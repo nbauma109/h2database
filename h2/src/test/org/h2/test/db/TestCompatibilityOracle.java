@@ -49,6 +49,7 @@ public class TestCompatibilityOracle extends TestDb {
         testVarchar();
         testAllSequences();
         testAllSequencesQualifiedColumns();
+        testNumberTypeName();
         deleteDb("oracle");
     }
 
@@ -143,6 +144,26 @@ public class TestCompatibilityOracle extends TestDb {
             assertTrue(stat.executeQuery("select * from w").next());
             conn.close();
         }
+    }
+
+    private void testNumberTypeName() throws SQLException {
+        deleteDb("oracle");
+        Connection conn = getConnection("oracle;MODE=Oracle");
+        Statement stat = conn.createStatement();
+        stat.execute("create table t(a number(19, 0), b decimal(10, 2), c int, d varchar2(10))");
+        assertColumnTypeNames(conn, "NUMBER", "NUMBER", "INTEGER", "CHARACTER VARYING");
+        stat.execute("set mode regular");
+        assertColumnTypeNames(conn, "NUMERIC", "DECIMAL", "INTEGER", "CHARACTER VARYING");
+        conn.close();
+    }
+
+    private void assertColumnTypeNames(Connection conn, String... typeNames) throws SQLException {
+        ResultSet rs = conn.getMetaData().getColumns(null, null, "T", null);
+        for (String typeName : typeNames) {
+            assertTrue(rs.next());
+            assertEquals(typeName, rs.getString("TYPE_NAME"));
+        }
+        assertFalse(rs.next());
     }
 
     private void testNotNullSyntax() throws SQLException {
