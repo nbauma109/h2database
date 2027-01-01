@@ -225,6 +225,7 @@ import org.h2.test.unit.TestPageStoreCoverage;
 import org.h2.test.unit.TestPattern;
 import org.h2.test.unit.TestPerfectHash;
 import org.h2.test.unit.TestPgServer;
+import org.h2.test.unit.TestReader;
 import org.h2.test.unit.TestRecovery;
 import org.h2.test.unit.TestReopen;
 import org.h2.test.unit.TestSampleApps;
@@ -1042,6 +1043,7 @@ kill -9 `jps -l | grep "org.h2.test." | cut -d " " -f 1`
         addTest(new TestObjectDeserialization());
         addTest(new TestOverflow());
         addTest(new TestPerfectHash());
+        addTest(new TestReader());
         addTest(new TestScriptReader());
         addTest(new TestSecurity());
         addTest(new TestShell());
@@ -1185,7 +1187,10 @@ kill -9 `jps -l | grep "org.h2.test." | cut -d " " -f 1`
             if (!Files.exists(trusted)) {
                 trusted = security.resolve("cacerts");
             }
-            KeyStore trustStore = KeyStore.getInstance(trusted.toFile(), (char[]) null);
+            KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
+            try (java.io.InputStream in = Files.newInputStream(trusted)) {
+                trustStore.load(in, null);
+            }
             KeyStore keyStore = CipherFactory.getKeyStore(CipherFactory.KEYSTORE_PASSWORD);
             trustStore.setCertificateEntry("h2-test", keyStore.getCertificate("h2"));
             KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());

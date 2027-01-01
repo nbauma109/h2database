@@ -5,6 +5,7 @@
  */
 package org.h2.util;
 
+import java.io.UnsupportedEncodingException;
 import java.io.ByteArrayOutputStream;
 import java.lang.ref.SoftReference;
 import java.net.URLEncoder;
@@ -443,7 +444,11 @@ public class StringUtils {
      */
     public static String urlEncode(String s) {
         try {
-            return URLEncoder.encode(s, StandardCharsets.UTF_8);
+            try {
+            return URLEncoder.encode(s, "UTF-8");
+        } catch (UnsupportedEncodingException e) {
+            throw DbException.convert(e);
+        }
         } catch (Exception e) {
             // UnsupportedEncodingException
             throw DbException.convert(e);

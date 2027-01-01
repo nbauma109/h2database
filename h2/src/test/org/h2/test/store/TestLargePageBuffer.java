@@ -5,6 +5,7 @@
  */
 package org.h2.test.store;
 
+import java.nio.file.Paths;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -59,7 +60,7 @@ public class TestLargePageBuffer extends TestBase {
     /** Checks pending and saved pages without requiring an asynchronous scheduling race. */
     @Override
     public void test() throws Exception {
-        Path parent = Path.of(getBaseDir());
+        Path parent = Paths.get(getBaseDir());
         Files.createDirectories(parent);
         Path root = Files.createTempDirectory(parent, "large-page-buffer-");
         // Remove only this test's newly generated fixture directory.

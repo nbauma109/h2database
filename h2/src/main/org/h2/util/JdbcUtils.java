@@ -5,12 +5,9 @@
  */
 package org.h2.util;
 
-import static org.h2.util.Bits.LONG_VH_BE;
-
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.ObjectInputFilter;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.ObjectStreamClass;
@@ -34,7 +31,6 @@ import java.util.Properties;
 
 import javax.naming.Context;
 import javax.sql.DataSource;
-
 import org.h2.api.ErrorCode;
 import org.h2.api.JavaObjectSerializer;
 import org.h2.engine.Constants;
@@ -415,10 +411,8 @@ public class JdbcUtils {
             }
             try (ObjectInputStream is = createObjectInputStream(new ByteArrayInputStream(data))) {
                 // Creates a filter: Allow specific class, allow java.base classes, reject everything else
-                ObjectInputFilter filter = ObjectInputFilter.Config.createFilter(
-                        SysProperties.ALLOWED_CLASSES.trim().replaceAll("\\s*,\\s*", ";") + ";!*"
-                );
-                is.setObjectInputFilter(filter);
+                DeserializationFilter.apply(is,
+                        SysProperties.ALLOWED_CLASSES.trim().replaceAll("\\s*,\\s*", ";") + ";!*");
                 return is.readObject();
             }
         } catch (Throwable e) {
@@ -457,8 +451,13 @@ public class JdbcUtils {
      * @throws DbException if serialization fails
      */
     public static ValueUuid deserializeUuid(byte[] data) {
-        if (data.length == 80 && Arrays.mismatch(data, 0, 64, UUID_PREFIX, 0, 64) < 0) {
-            return ValueUuid.get((long) LONG_VH_BE.get(data, 72), (long) LONG_VH_BE.get(data, 64));
+        uuid: if (data.length == 80) {
+            for (int i = 0; i < 64; i++) {
+                if (data[i] != UUID_PREFIX[i]) {
+                    break uuid;
+                }
+            }
+            return ValueUuid.get(Bits.readLong(data, 72), Bits.readLong(data, 64));
         }
         throw DbException.get(ErrorCode.DESERIALIZATION_FAILED_1, "Is not a UUID");
     }

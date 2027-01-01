@@ -5,9 +5,9 @@
  */
 package org.h2.mvstore.type;
 
+import org.h2.util.DeserializationFilter;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.ObjectInputFilter;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.lang.reflect.Array;
@@ -377,9 +377,8 @@ public class ObjectDataType extends BasicDataType<Object> {
             ByteArrayInputStream in = new ByteArrayInputStream(data);
             ObjectInputStream is = new ObjectInputStream(in);
             // honor the h2.allowedClasses allow-list, like JdbcUtils.deserialize
-            ObjectInputFilter filter = ObjectInputFilter.Config.createFilter(
+            DeserializationFilter.apply(is,
                     SysProperties.ALLOWED_CLASSES.trim().replaceAll("\\s*,\\s*", ";") + ";!*");
-            is.setObjectInputFilter(filter);
             return is.readObject();
         } catch (Throwable e) {
             throw DataUtils.newIllegalArgumentException(

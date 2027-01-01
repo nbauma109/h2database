@@ -5,6 +5,7 @@
  */
 package org.h2.table;
 
+import java.util.Collections;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -1118,7 +1119,7 @@ public abstract class Table extends SchemaObject {
     }
 
     public final Iterable<Constraint> getConstraints() {
-        return constraints == null ? List.of() : constraints;
+        return constraints == null ? Collections.emptyList() : constraints;
     }
 
     /**

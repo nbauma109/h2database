@@ -30,7 +30,8 @@ import org.h2.value.ValueVarchar;
 /**
  * Represents the meta data for a database.
  */
-public final class JdbcDatabaseMetaData extends TraceObject implements DatabaseMetaData {
+public final class JdbcDatabaseMetaData extends TraceObject
+        implements DatabaseMetaData, JdbcDatabaseMetaDataBackwardsCompat {
 
     private final JdbcConnection conn;
 
@@ -2497,7 +2498,7 @@ public final class JdbcDatabaseMetaData extends TraceObject implements DatabaseM
     @Override
     public int getJDBCMinorVersion() {
         debugCodeCall("getJDBCMinorVersion");
-        return 3;
+        return 2;
     }
 
     /**

@@ -478,7 +478,7 @@ public class FullTextLucene extends FullText {
                 Parser p = new Parser(session);
                 for (int i = 0, len = docs.scoreDocs.length; limit > 0 && i < len; i++) {
                     ScoreDoc sd = docs.scoreDocs[i];
-                    Document doc = searcher.getIndexReader().storedFields().document(sd.doc);
+                    Document doc = searcher.doc(sd.doc);
                     float score = sd.score;
                     String q = doc.get(LUCENE_FIELD_QUERY);
                     int idx = q.indexOf(" WHERE ");

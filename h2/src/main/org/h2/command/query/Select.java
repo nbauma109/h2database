@@ -5,6 +5,7 @@
  */
 package org.h2.command.query;
 
+import java.util.Collections;
 import static org.h2.expression.Expression.WITHOUT_PARENTHESES;
 import static org.h2.util.HasSQL.ADD_PLAN_INFORMATION;
 import static org.h2.util.HasSQL.DEFAULT_SQL_FLAGS;
@@ -634,7 +635,7 @@ public class Select extends Query {
                 return null;
             }
             // sort just on constants - can use scan index
-            return List.of(new IndexSort(topTableFilter.getTable().getScanIndex(session), false));
+            return Collections.singletonList(new IndexSort(topTableFilter.getTable().getScanIndex(session), false));
         }
         Column[] sortCols;
         int[] sortTypes = sort.getSortTypesWithNullOrdering();
@@ -644,7 +645,7 @@ public class Select extends Query {
                 // special case: order by _ROWID_
                 Index index = topTableFilter.getTable().getScanIndex(session);
                 if (index.isRowIdIndex()) {
-                    return List.of(new IndexSort(index, needMore ? sortedColumns : IndexSort.FULLY_SORTED,
+                    return Collections.singletonList(new IndexSort(index, needMore ? sortedColumns : IndexSort.FULLY_SORTED,
                             (sortTypes[sortIndex[0]] & SortOrder.DESCENDING) != 0));
                 }
             }

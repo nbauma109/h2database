@@ -69,7 +69,8 @@ import org.h2.value.ValueVarchar;
  * should be used.
  * </p>
  */
-public class JdbcConnection extends TraceObject implements Connection, CastDataProvider {
+public class JdbcConnection extends TraceObject implements Connection, JdbcConnectionBackwardsCompat,
+        CastDataProvider {
 
     private static final String NUM_SERVERS = "numServers";
     private static final String PREFIX_SERVER = "server";
@@ -830,7 +831,7 @@ public class JdbcConnection extends TraceObject implements Connection, CastDataP
         try {
             debugCodeCall("getTypeMap");
             checkClosed();
-            return Map.of();
+            return Collections.emptyMap();
         } catch (Exception e) {
             throw logAndConvert(e);
         }

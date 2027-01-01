@@ -459,4 +459,30 @@ public class IOUtils {
         return File.separatorChar == '/' ? path.replace('\\', '/') : path.replace('/', '\\');
     }
 
+    /**
+     * Read up to the given number of bytes, growing the buffer only as data
+     * arrives (a Java 8 replacement for InputStream.readNBytes(int)).
+     *
+     * @param in the input stream
+     * @param len the maximum number of bytes
+     * @return the bytes read, fewer than requested only at end of stream
+     * @throws IOException on failure
+     */
+    public static byte[] readUpTo(InputStream in, int len) throws IOException {
+        if (len < 0) {
+            throw new IllegalArgumentException("len < 0");
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(len, 8192));
+        byte[] buffer = new byte[Math.min(len, 8192)];
+        while (len > 0) {
+            int n = in.read(buffer, 0, Math.min(len, buffer.length));
+            if (n < 0) {
+                break;
+            }
+            out.write(buffer, 0, n);
+            len -= n;
+        }
+        return out.toByteArray();
+    }
+
 }

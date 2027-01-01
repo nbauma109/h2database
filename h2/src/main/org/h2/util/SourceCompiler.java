@@ -382,7 +382,7 @@ public class SourceCompiler {
             copyInThread(p.getInputStream(), buff);
             copyInThread(p.getErrorStream(), buff);
             p.waitFor();
-            String output = buff.toString(StandardCharsets.UTF_8);
+            String output = Utils10.byteArrayOutputStreamToString(buff, StandardCharsets.UTF_8);
             handleSyntaxError(output, p.exitValue(), compileDir);
             return p.exitValue();
         } catch (Exception e) {
@@ -403,7 +403,7 @@ public class SourceCompiler {
         PrintStream old = System.err;
         ByteArrayOutputStream buff = new ByteArrayOutputStream();
         try {
-            System.setErr(new PrintStream(buff, false, StandardCharsets.UTF_8));
+            System.setErr(new PrintStream(buff, false, "UTF-8"));
             Method compile;
             compile = JAVAC_SUN.getMethod("compile", String[].class);
             Object javac = JAVAC_SUN.getDeclaredConstructor().newInstance();
@@ -417,7 +417,7 @@ public class SourceCompiler {
                     "-d", dir,
                     "-encoding", "UTF-8",
                     javaFile.toAbsolutePath().toString() });
-            String output = buff.toString(StandardCharsets.UTF_8);
+            String output = Utils10.byteArrayOutputStreamToString(buff, StandardCharsets.UTF_8);
             handleSyntaxError(output, status, compileDir);
         } catch (Exception e) {
             throw DbException.convert(e);

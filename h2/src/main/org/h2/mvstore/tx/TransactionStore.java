@@ -859,7 +859,7 @@ public class TransactionStore implements AutoCloseable
             final long toLogId) {
 
         final MVMap<Long,Record<?,?>> undoLog = undoLogs[t.getId()];
-        return new Iterator<>() {
+        return new Iterator<Change>() {
 
             private long logId = maxLogId - 1;
             private Change current;

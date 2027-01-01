@@ -28,6 +28,7 @@ import org.h2.tools.DeleteDbFiles;
 import org.h2.tools.DirectRecover;
 import org.h2.tools.Recover;
 import org.h2.util.IOUtils;
+import org.h2.util.Utils10;
 
 /**
  * Tests database recovery.
@@ -395,10 +396,10 @@ public class TestRecovery extends TestDb {
         }
         Recover rec = direct ? new DirectRecover(false) : new Recover();
         ByteArrayOutputStream buff = new ByteArrayOutputStream();
-        rec.setOut(new PrintStream(buff, true, StandardCharsets.UTF_8));
+        rec.setOut(new PrintStream(buff, true, "UTF-8"));
         rec.runTool("-dir", getBaseDir(), "-db", "recovery");
         String error = "org.h2.mvstore.MVStoreException: File corrupted";
-        assertContains(buff.toString(StandardCharsets.UTF_8), error);
+        assertContains(buff.toString("UTF-8"), error);
         String scriptName = getBaseDir() + (direct ? "/recovery.sql" : "/recovery.h2.sql");
         String script = new String(IOUtils.readBytesAndClose(
                 FileUtils.newInputStream(scriptName), -1), StandardCharsets.UTF_8);
@@ -493,7 +494,7 @@ public class TestRecovery extends TestDb {
         ByteArrayOutputStream buff = new ByteArrayOutputStream();
         rec.setOut(new PrintStream(buff, false, "UTF-8"));
         rec.runTool("-dir", getBaseDir(), "-db", "recovery", "-trace");
-        String out = buff.toString(StandardCharsets.UTF_8);
+        String out = Utils10.byteArrayOutputStreamToString(buff, StandardCharsets.UTF_8);
         assertContains(out, "Created file");
 
         Connection conn2 = getConnection("recovery2");
@@ -536,7 +537,7 @@ public class TestRecovery extends TestDb {
         final ByteArrayOutputStream buff = new ByteArrayOutputStream(); // capture the console output
         recover.setOut(new PrintStream(buff, false, "UTF-8"));
         recover.runTool("-dir", getBaseDir(), "-db", "recovery", "-trace");
-        String consoleOut = buff.toString(StandardCharsets.UTF_8);
+        String consoleOut = Utils10.byteArrayOutputStreamToString(buff, StandardCharsets.UTF_8);
         assertContains(consoleOut, "Created file");
 
         Connection conn2 = getConnection("recovery2");

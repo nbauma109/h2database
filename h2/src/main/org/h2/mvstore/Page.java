@@ -9,8 +9,7 @@ import static org.h2.engine.Constants.MEMORY_ARRAY;
 import static org.h2.engine.Constants.MEMORY_OBJECT;
 import static org.h2.engine.Constants.MEMORY_POINTER;
 import static org.h2.mvstore.DataUtils.PAGE_TYPE_LEAF;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.VarHandle;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -1045,14 +1044,9 @@ public abstract class Page<K,V> implements Cloneable {
         @SuppressWarnings("rawtypes")
         static final PageReference EMPTY = new PageReference<>(null, 0, 0);
 
-        private static final VarHandle PAGE;
-        static {
-            try {
-                PAGE = MethodHandles.lookup().findVarHandle(PageReference.class, "page", Page.class);
-            } catch (ReflectiveOperationException e) {
-                throw new ExceptionInInitializerError(e);
-            }
-        }
+        @SuppressWarnings("rawtypes")
+        private static final AtomicReferenceFieldUpdater<PageReference, Page> PAGE =
+                AtomicReferenceFieldUpdater.newUpdater(PageReference.class, Page.class, "page");
 
         /**
          * The position, if known, or 0.
@@ -1072,7 +1066,7 @@ public abstract class Page<K,V> implements Cloneable {
          * {@code page == null} together with a stale {@code pos == 0} and fail with
          * "Position 0" although the tree is consistent.
          */
-        private Page<K,V> page;
+        private volatile Page<K,V> page;
 
         /**
          * The descendant count for this child page.
@@ -1108,7 +1102,7 @@ public abstract class Page<K,V> implements Cloneable {
 
         @SuppressWarnings("unchecked")
         public Page<K,V> getPage() {
-            return (Page<K,V>) PAGE.getAcquire(this);
+            return (Page<K,V>) page;
         }
 
         /**
@@ -1125,7 +1119,7 @@ public abstract class Page<K,V> implements Cloneable {
                     assert count == p.getTotalCount() : count + " != " + p.getTotalCount();
                     // 'pos' was stamped by resetPos() earlier on this thread; the release
                     // write below publishes it to any reader that observes the cleared page
-                    PAGE.setRelease(this, (Page<K,V>) null);
+                    PAGE.lazySet(this, null);
                 }
             }
         }

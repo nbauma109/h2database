@@ -42,7 +42,6 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.JarOutputStream;
-import java.util.spi.ToolProvider;
 import java.util.zip.CRC32;
 import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
@@ -534,12 +533,16 @@ public class BuildBase {
                         "Generating ",
                 }));
             }
-            ToolProvider tool = ToolProvider.findFirst("javadoc").orElse(null);
-            if (tool != null) {
-                result = tool.run(System.out, System.err, args);
-            } else {
-                result = exec(getJdkTool("javadoc"), args(args));
+            Class<?> clazz;
+            try {
+                clazz = Class.forName("jdk.javadoc.internal.tool.Main");
+            } catch (Exception e) {
+                clazz = Class.forName("com.sun.tools.javadoc.Main");
             }
+            Method execute = clazz.getMethod("execute", String[].class);
+            result = (Integer) invoke(execute, null, new Object[] { args });
+        } catch (Exception e) {
+            result = exec("javadoc", args(args));
         } finally {
             System.setOut(old);
         }
@@ -894,9 +897,14 @@ public class BuildBase {
      * @return the Java version (8, 9, 10, 11, 12, 13, etc)
      */
     public static int getJavaVersion() {
-        int version = 11;
+        int version = 8;
         String v = getJavaSpecVersion();
         if (v != null) {
+            int idx = v.indexOf('.');
+            if (idx >= 0) {
+                // 1.8
+                v = v.substring(idx + 1);
+            }
             version = Integer.parseInt(v);
         }
         return version;

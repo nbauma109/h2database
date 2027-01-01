@@ -5,7 +5,7 @@
  */
 package org.h2.expression.condition;
 
-import java.util.List;
+import java.util.ArrayList;
 
 import org.h2.engine.SessionLocal;
 import org.h2.expression.Expression;
@@ -75,8 +75,10 @@ public final class BooleanTest extends SimplePredicate {
             if (c.getType().getValueType() == Value.BOOLEAN && filter == c.getTableFilter()) {
                 if (not) {
                     if (right == null && c.getColumn().isNullable()) {
-                        filter.addIndexCondition(
-                                IndexCondition.getInList(c, List.of(ValueExpression.FALSE, ValueExpression.TRUE)));
+                        ArrayList<Expression> list = new ArrayList<>(2);
+                        list.add(ValueExpression.FALSE);
+                        list.add(ValueExpression.TRUE);
+                        filter.addIndexCondition(IndexCondition.getInList(c, list));
                     }
                 } else {
                     filter.addIndexCondition(IndexCondition.get(Comparison.EQUAL_NULL_SAFE, c,

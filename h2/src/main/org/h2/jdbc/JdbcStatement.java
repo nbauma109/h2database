@@ -45,7 +45,7 @@ import org.h2.util.Utils;
  * }
  * </pre>
  */
-public class JdbcStatement extends TraceObject implements Statement {
+public class JdbcStatement extends TraceObject implements Statement, JdbcStatementBackwardsCompat {
 
     protected JdbcConnection conn;
     protected Session session;

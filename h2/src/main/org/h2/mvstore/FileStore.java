@@ -1170,7 +1170,7 @@ public abstract class FileStore<C extends Chunk<C>>
         // we need to read layout map and for that we need metadata about chunks map's pages resides in.
         // StackOverflowException is always looming here, and good solution is due.
         // For now, we just reverse iterator so latest chunks will come first (mostly).
-        return () -> new Iterator<>() {
+        return () -> new Iterator<C>() {
             private final Cursor<String, String> cursor =
                     layoutMap.cursor(DataUtils.LAYOUT_CHUNK + Character.MAX_VALUE, // upper boundary of chunks metadata
                                                     null, true);

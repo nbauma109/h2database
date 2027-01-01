@@ -266,11 +266,11 @@ public class Profiler implements Runnable {
             copyInThread(p.getInputStream(), out);
             copyInThread(p.getErrorStream(), err);
             p.waitFor();
-            String e = err.toString(StandardCharsets.UTF_8);
-            if (!e.isEmpty()) {
+            String e = Utils10.byteArrayOutputStreamToString(err, StandardCharsets.UTF_8);
+            if (e.length() > 0) {
                 throw new RuntimeException(e);
             }
-            return out.toString(StandardCharsets.UTF_8);
+            return Utils10.byteArrayOutputStreamToString(out, StandardCharsets.UTF_8);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }

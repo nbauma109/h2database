@@ -55,7 +55,7 @@ public class TestVersionedValueType extends TestBase {
             ValueDataType valueType = new ValueDataType();
             valueType.write(buff, ValueInteger.get(1000));
             valueType.write(buff, ValueInteger.get(999));
-            ByteBuffer data = buff.getBuffer().flip();
+            ByteBuffer data = (ByteBuffer) buff.getBuffer().flip();
             assertValue(type.read(data), OPERATION_ID + logId, -1, 1000, 999);
             assertFalse(data.hasRemaining());
         }
@@ -122,7 +122,7 @@ public class TestVersionedValueType extends TestBase {
         assertFalse(buff.hasRemaining());
         WriteBuffer written = new WriteBuffer();
         type.write(written, value);
-        ByteBuffer data = written.getBuffer().flip();
+        ByteBuffer data = (ByteBuffer) written.getBuffer().flip();
         byte[] actual = new byte[data.remaining()];
         data.get(actual);
         assertEquals(encoded, actual);

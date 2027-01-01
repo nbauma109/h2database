@@ -297,7 +297,7 @@ class WebThread extends WebApp implements Runnable {
             // Grow the buffer with the bytes actually received instead of
             // allocating the full declared Content-Length up front; this also
             // stops the read loop from spinning if the client closes early.
-            byte[] bytes = input.readNBytes(dataLength);
+            byte[] bytes = IOUtils.readUpTo(input, dataLength);
             if (bytes.length != dataLength) {
                 throw new EOFException();
             }

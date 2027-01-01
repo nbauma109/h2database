@@ -5,6 +5,7 @@
  */
 package org.h2.mvstore.type;
 
+import org.h2.util.Bits;
 import org.h2.mvstore.DataUtils;
 import org.h2.mvstore.WriteBuffer;
 import java.nio.ByteBuffer;
@@ -47,6 +48,6 @@ public final class ByteArrayDataType extends BasicDataType<byte[]>
 
     @Override
     public int compare(byte[] one, byte[] two) {
-        return Arrays.compareUnsigned(one, two);
+        return Bits.compareNotNullUnsigned(one, two);
     }
 }
