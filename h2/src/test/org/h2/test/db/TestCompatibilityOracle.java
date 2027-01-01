@@ -147,8 +147,13 @@ public class TestCompatibilityOracle extends TestDb {
     }
 
     private void testNumberTypeName() throws SQLException {
+        testNumberTypeName("oracle;MODE=Oracle");
+        testNumberTypeName("oracle;MODE=Oracle;OLD_INFORMATION_SCHEMA=TRUE");
+    }
+
+    private void testNumberTypeName(String url) throws SQLException {
         deleteDb("oracle");
-        Connection conn = getConnection("oracle;MODE=Oracle");
+        Connection conn = getConnection(url);
         Statement stat = conn.createStatement();
         stat.execute("create table t(a number(19, 0), b decimal(10, 2), c int, d varchar2(10))");
         assertColumnTypeNames(conn, "NUMBER", "NUMBER", "INTEGER", "CHARACTER VARYING");
