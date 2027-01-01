@@ -148,6 +148,16 @@
        where to possibly find tools.jar and annoyingly its called classes.jar on OSX -->
   <profiles>
     <profile>
+      <!-- source and target alone would compile against the newer class library -->
+      <id>java-8-api</id>
+      <activation>
+        <jdk>[9,)</jdk>
+      </activation>
+      <properties>
+        <maven.compiler.release>8</maven.compiler.release>
+      </properties>
+    </profile>
+    <profile>
       <id>jigsaw-jdk</id>
       <activation>
         <jdk>[1.9,)</jdk>

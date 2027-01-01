@@ -174,6 +174,9 @@ public class Build extends BuildBase {
         String version = getTargetJavaVersion();
         if (version != null) {
             args = args.plus("-target", version, "-source", version);
+        } else if (getJavaVersion() > 8) {
+            // compile against the Java 8 API, not only for its class file version
+            args = args.plus("--release", "8");
         }
         javac(args, files);
 
@@ -190,6 +193,9 @@ public class Build extends BuildBase {
                 "-classpath", classpath);
         if (version != null) {
             args = args.plus("-target", version, "-source", version);
+        } else if (getJavaVersion() > 8) {
+            // compile against the Java 8 API, not only for its class file version
+            args = args.plus("--release", "8");
         }
         javac(args, files);
 
@@ -354,6 +360,9 @@ public class Build extends BuildBase {
         String version = getTargetJavaVersion();
         if (version != null) {
             args = args.plus("-target", version, "-source", version);
+        } else if (getJavaVersion() > 8) {
+            // compile against the Java 8 API, not only for its class file version
+            args = args.plus("--release", "8");
         }
         javac(args, files);
     }
