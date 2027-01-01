@@ -570,6 +570,16 @@ public final class Sequence extends SchemaObject {
         return baseValue;
     }
 
+    /**
+     * Returns the value written to disk, it is ahead of the base value by the
+     * cached values.
+     *
+     * @return the persisted value
+     */
+    public synchronized long getPersistedValue() {
+        return margin;
+    }
+
     public synchronized long getCurrentValue() {
         return baseValue - increment;
     }

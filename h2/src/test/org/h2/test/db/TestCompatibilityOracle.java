@@ -77,6 +77,14 @@ public class TestCompatibilityOracle extends TestDb {
         assertFalse(rs.next());
         assertSingleValue(stat, "select count(*) from sys.all_sequences where sequence_owner = 'OTHER'", 1);
 
+        // cached and not cached sequences
+        stat.execute("create sequence seq_c cache 20");
+        stat.executeQuery("select seq_c.nextval from dual").next();
+        assertSingleValue(stat, "select cache_size from all_sequences where sequence_name = 'SEQ_C'", 20);
+        assertSingleValue(stat, "select last_number from all_sequences where sequence_name = 'SEQ_C'", 21);
+        assertSingleValue(stat, "select cache_size from all_sequences where sequence_name = 'SEQ_A'", 0);
+        stat.execute("drop sequence seq_c");
+
         // stored view
         stat.execute("create view v as select sequence_name from all_sequences");
         if (!config.memory) {

@@ -73,8 +73,10 @@ public class AllSequencesTable extends VirtualConstructedTable {
                         number(sequence.getIncrement()), //
                         ValueVarchar.get(sequence.getCycle().isCycle() ? "Y" : "N", session), //
                         ValueVarchar.get("N", session), //
-                        number(sequence.getCacheSize()), //
-                        number(sequence.getBaseValue()), //
+                        // H2 uses 1 for NOCACHE, Oracle shows 0
+                        number(sequence.getCacheSize() > 1 ? sequence.getCacheSize() : 0), //
+                        // the high-water mark written to disk, as in Oracle
+                        number(sequence.getPersistedValue()), //
                 });
             }
         }
