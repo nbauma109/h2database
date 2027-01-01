@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -411,7 +411,7 @@ public class Profiler implements Runnable {
 
     private static boolean startsWithAny(String s, String[] prefixes) {
         for (String p : prefixes) {
-            if (p.length() > 0 && s.startsWith(p)) {
+            if (!p.isEmpty() && s.startsWith(p)) {
                 return true;
             }
         }
@@ -420,12 +420,7 @@ public class Profiler implements Runnable {
 
     private static int increment(HashMap<String, Integer> map, String trace,
             int minCount) {
-        Integer oldCount = map.get(trace);
-        if (oldCount == null) {
-            map.put(trace, 1);
-        } else {
-            map.put(trace, oldCount + 1);
-        }
+        map.merge(trace, 1, Integer::sum);
         while (map.size() > MAX_ELEMENTS) {
             for (Iterator<Map.Entry<String, Integer>> ei =
                     map.entrySet().iterator(); ei.hasNext();) {
@@ -462,7 +457,7 @@ public class Profiler implements Runnable {
             buff.append(" of ").append(threadDumps).append(" thread dumps");
         }
         buff.append(":").append(LINE_SEPARATOR);
-        if (counts.size() == 0) {
+        if (counts.isEmpty()) {
             buff.append("(none)").append(LINE_SEPARATOR);
         }
         HashMap<String, Integer> copy = new HashMap<>(counts);

@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -16,7 +16,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Set;
+import java.util.NavigableSet;
 import java.util.TreeSet;
 
 import org.h2.api.ErrorCode;
@@ -238,7 +238,7 @@ public class TestTableEngines extends TestDb {
         checkPlan(stat, "select * from t order by c, b", "IDX_C_B_A");
         checkPlan(stat, "select * from t order by b", "IDX_B_A");
         checkPlan(stat, "select * from t order by b, a", "IDX_B_A");
-        checkPlan(stat, "select * from t order by b, c", "scan");
+        checkPlan(stat, "select * from t order by b, c", "IDX_B_A");
         checkPlan(stat, "select * from t order by a, b", "scan");
         checkPlan(stat, "select * from t order by a, c, b", "scan");
 
@@ -544,8 +544,8 @@ public class TestTableEngines extends TestDb {
                 }
 
                 @Override
-                public long getDiskSpaceUsed() {
-                    return table.getDiskSpaceUsed();
+                public long getDiskSpaceUsed(boolean approximate) {
+                    return table.getDiskSpaceUsed(false, approximate);
                 }
 
                 @Override
@@ -576,7 +576,7 @@ public class TestTableEngines extends TestDb {
                 @Override
                 public double getCost(SessionLocal session, int[] masks,
                         TableFilter[] filters, int filter, SortOrder sortOrder,
-                        AllColumnsForPlan allColumnsSet) {
+                        AllColumnsForPlan allColumnsSet, boolean isSelectCommand) {
                     return 0;
                 }
 
@@ -586,7 +586,7 @@ public class TestTableEngines extends TestDb {
                 }
 
                 @Override
-                public Cursor find(SessionLocal session, SearchRow first, SearchRow last) {
+                public Cursor find(SessionLocal session, SearchRow first, SearchRow last, boolean reverse) {
                     return new SingleRowCursor(row);
                 }
 
@@ -647,8 +647,8 @@ public class TestTableEngines extends TestDb {
             }
 
             @Override
-            public ArrayList<Index> getIndexes() {
-                return null;
+            public List<Index> getIndexes() {
+                return Collections.emptyList();
             }
 
             @Override
@@ -736,7 +736,7 @@ public class TestTableEngines extends TestDb {
                 }
 
                 @Override
-                public Cursor find(SessionLocal session, SearchRow first, SearchRow last) {
+                public Cursor find(SessionLocal session, SearchRow first, SearchRow last, boolean reverse) {
                     return new SingleRowCursor(row);
                 }
 
@@ -777,32 +777,29 @@ public class TestTableEngines extends TestDb {
     private static class TreeSetTable extends TableBase {
         int dataModificationId;
 
-        ArrayList<Index> indexes;
+        ArrayList<Index> indexes = new ArrayList<>(2);
 
         TreeSetIndex scan = new TreeSetIndex(this, "scan",
                 IndexColumn.wrap(getColumns()), IndexType.createScan(false)) {
             @Override
             public double getCost(SessionLocal session, int[] masks,
                     TableFilter[] filters, int filter, SortOrder sortOrder,
-                    AllColumnsForPlan allColumnsSet) {
+                    AllColumnsForPlan allColumnsSet, boolean isSelectCommand) {
                 return getCostRangeIndex(masks, getRowCount(session), filters,
-                        filter, sortOrder, true, allColumnsSet);
+                        filter, sortOrder, true, allColumnsSet, isSelectCommand);
             }
         };
 
         TreeSetTable(CreateTableData data) {
             super(data);
+            indexes.add(scan);
         }
 
         @Override
         public long truncate(SessionLocal session) {
             long result = getRowCountApproximation(session);
-            if (indexes != null) {
-                for (Index index : indexes) {
-                    index.truncate(session);
-                }
-            } else {
-                scan.truncate(session);
+            for (Index index : indexes) {
+                index.truncate(session);
             }
             dataModificationId++;
             return result;
@@ -810,24 +807,16 @@ public class TestTableEngines extends TestDb {
 
         @Override
         public void removeRow(SessionLocal session, Row row) {
-            if (indexes != null) {
-                for (Index index : indexes) {
-                    index.remove(session, row);
-                }
-            } else {
-                scan.remove(session, row);
+            for (Index index : indexes) {
+                index.remove(session, row);
             }
             dataModificationId++;
         }
 
         @Override
         public void addRow(SessionLocal session, Row row) {
-            if (indexes != null) {
-                for (Index index : indexes) {
-                    index.add(session, row);
-                }
-            } else {
-                scan.add(session, row);
+            for (Index index : indexes) {
+                index.add(session, row);
             }
             dataModificationId++;
         }
@@ -835,11 +824,6 @@ public class TestTableEngines extends TestDb {
         @Override
         public Index addIndex(SessionLocal session, String indexName, int indexId, IndexColumn[] cols,
                 int uniqueColumnCount, IndexType indexType, boolean create, String indexComment) {
-            if (indexes == null) {
-                indexes = new ArrayList<>(2);
-                // Scan must be always at 0.
-                indexes.add(scan);
-            }
             Index index = new TreeSetIndex(this, indexName, cols, indexType);
             for (SearchRow row : scan.set) {
                 index.add(session, (Row) row);
@@ -954,10 +938,15 @@ public class TestTableEngines extends TestDb {
         }
 
         @Override
-        public Cursor find(SessionLocal session, SearchRow first, SearchRow last) {
-            Set<SearchRow> subSet;
+        public Cursor find(SessionLocal session, SearchRow first, SearchRow last, boolean reverse) {
+            if (reverse) {
+                SearchRow temp = first;
+                first = last;
+                last = temp;
+            }
+            NavigableSet<SearchRow> subSet;
             if (first != null && last != null && compareRows(last, first) < 0) {
-                subSet = Collections.emptySet();
+                subSet = Collections.emptyNavigableSet();
             } else {
                 if (first != null) {
                     first = set.floor(mark(first, true));
@@ -978,6 +967,9 @@ public class TestTableEngines extends TestDb {
                 } else {
                     throw new IllegalStateException();
                 }
+                if (reverse) {
+                    subSet = subSet.descendingSet();
+                }
             }
             return new IteratorCursor(subSet.iterator());
         }
@@ -985,9 +977,9 @@ public class TestTableEngines extends TestDb {
         @Override
         public double getCost(SessionLocal session, int[] masks,
                 TableFilter[] filters, int filter, SortOrder sortOrder,
-                AllColumnsForPlan allColumnsSet) {
+                AllColumnsForPlan allColumnsSet, boolean isSelectCommand) {
             return getCostRangeIndex(masks, set.size(), filters, filter,
-                    sortOrder, false, allColumnsSet);
+                    sortOrder, false, allColumnsSet, isSelectCommand);
         }
 
         @Override
@@ -1007,8 +999,8 @@ public class TestTableEngines extends TestDb {
 
         @Override
         public Cursor findFirstOrLast(SessionLocal session, boolean first) {
-            return new SingleRowCursor((Row)
-                    (set.isEmpty() ? null : first ? set.first() : set.last()));
+            return set.isEmpty() ? SingleRowCursor.EMPTY
+                    : new SingleRowCursor((Row) (first ? set.first() : set.last()));
         }
 
         @Override

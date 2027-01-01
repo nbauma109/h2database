@@ -1,16 +1,18 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
 package org.h2.table;
 
+import java.util.Collections;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 
+import org.h2.command.QueryScope;
 import org.h2.command.query.AllColumnsForPlan;
 import org.h2.command.query.Query;
 import org.h2.engine.DbObject;
@@ -25,7 +27,6 @@ import org.h2.message.DbException;
 import org.h2.result.Row;
 import org.h2.result.SortOrder;
 import org.h2.schema.Schema;
-import org.h2.util.StringUtils;
 import org.h2.value.TypeInfo;
 import org.h2.value.Value;
 
@@ -87,19 +88,13 @@ public abstract class QueryExpressionTable extends Table {
      *            clause overriding usual select names)
      * @param theQuery
      *            - the query object we want the column list for
-     * @param querySQLOutput
-     *            - array of length 1 to receive extra 'output' field in
-     *            addition to return value - containing the SQL query of the
-     *            Query object
+     * @param cte
+     *            {@code true} for CTE
      * @return a list of column object returned by withQuery
      */
-    public static List<Column> createQueryColumnTemplateList(String[] cols, Query theQuery, String[] querySQLOutput) {
+    public static List<Column> createQueryColumnTemplateList(String[] cols, Query theQuery, boolean cte) {
         ArrayList<Column> columnTemplateList = new ArrayList<>();
         theQuery.prepare();
-        // String array of length 1 is to receive extra 'output' field in
-        // addition to
-        // return value
-        querySQLOutput[0] = StringUtils.cache(theQuery.getPlanSQL(ADD_PLAN_INFORMATION));
         SessionLocal session = theQuery.getSession();
         ArrayList<Expression> withExpressions = theQuery.getExpressions();
         for (int i = 0; i < withExpressions.size(); ++i) {
@@ -107,25 +102,14 @@ public abstract class QueryExpressionTable extends Table {
             // use the passed in column name if supplied, otherwise use alias
             // (if found) otherwise use column name derived from column
             // expression
-            String columnName = cols != null && cols.length > i ? cols[i] : columnExp.getColumnNameForView(session, i);
+            String columnName = cols != null && cols.length > i ? cols[i]
+                    : columnExp.getColumnNameForView(session, i, cte);
             columnTemplateList.add(new Column(columnName, columnExp.getType()));
         }
         return columnTemplateList;
     }
 
-    static int getMaxParameterIndex(ArrayList<Parameter> parameters) {
-        int result = -1;
-        for (Parameter p : parameters) {
-            if (p != null) {
-                result = Math.max(result, p.getIndex());
-            }
-        }
-        return result;
-    }
-
     Query viewQuery;
-
-    QueryExpressionIndex index;
 
     ArrayList<Table> tables;
 
@@ -137,7 +121,8 @@ public abstract class QueryExpressionTable extends Table {
         super(schema, id, name, false, true);
     }
 
-    Column[] initColumns(SessionLocal session, Column[] columnTemplates, Query query, boolean isDerivedTable) {
+    Column[] initColumns(SessionLocal session, Column[] columnTemplates, Query query, boolean isDerivedTable,
+            boolean cte) {
         ArrayList<Expression> expressions = query.getExpressions();
         final int count = query.getColumnCount();
         ArrayList<Column> list = new ArrayList<>(count);
@@ -150,7 +135,7 @@ public abstract class QueryExpressionTable extends Table {
                 type = columnTemplates[i].getType();
             }
             if (name == null) {
-                name = isDerivedTable ? expr.getAlias(session, i) : expr.getColumnNameForView(session, i);
+                name = isDerivedTable ? expr.getAlias(session, i) : expr.getColumnNameForView(session, i, cte);
             }
             if (type.getValueType() == Value.UNKNOWN) {
                 type = expr.getType();
@@ -184,19 +169,21 @@ public abstract class QueryExpressionTable extends Table {
 
     @Override
     public final PlanItem getBestPlanItem(SessionLocal session, int[] masks, TableFilter[] filters, int filter,
-            SortOrder sortOrder, AllColumnsForPlan allColumnsSet) {
+            SortOrder sortOrder, AllColumnsForPlan allColumnsSet, boolean isSelectCommand) {
         final CacheKey cacheKey = new CacheKey(masks, this);
         Map<Object, QueryExpressionIndex> indexCache = session.getViewIndexCache(getTableType() == null);
         QueryExpressionIndex i = indexCache.get(cacheKey);
         if (i == null || i.isExpired()) {
-            i = new QueryExpressionIndex(this, index, session, masks, filters, filter, sortOrder);
+            i = createIndex(session, masks);
             indexCache.put(cacheKey, i);
         }
         PlanItem item = new PlanItem();
-        item.cost = i.getCost(session, masks, filters, filter, sortOrder, allColumnsSet);
+        item.cost = i.getCost(session, masks, filters, filter, sortOrder, allColumnsSet, isSelectCommand);
         item.setIndex(i);
         return item;
     }
+
+    abstract QueryExpressionIndex createIndex(SessionLocal session, int[] masks);
 
     @Override
     public boolean isQueryComparable() {
@@ -240,7 +227,6 @@ public abstract class QueryExpressionTable extends Table {
 
     @Override
     public final boolean canGetRowCount(SessionLocal session) {
-        // TODO could get the row count, but not that easy
         return false;
     }
 
@@ -258,11 +244,11 @@ public abstract class QueryExpressionTable extends Table {
      */
     public final int getParameterOffset(ArrayList<Parameter> additionalParameters) {
         Query topQuery = getTopQuery();
-        int result = topQuery == null ? -1 : getMaxParameterIndex(topQuery.getParameters());
+        int result = topQuery == null ? 0 : Parameter.getMaxIndex(topQuery.getParameters());
         if (additionalParameters != null) {
-            result = Math.max(result, getMaxParameterIndex(additionalParameters));
+            result = Math.max(result, Parameter.getMaxIndex(additionalParameters));
         }
-        return result + 1;
+        return result;
     }
 
     @Override
@@ -271,8 +257,8 @@ public abstract class QueryExpressionTable extends Table {
     }
 
     @Override
-    public final ArrayList<Index> getIndexes() {
-        return null;
+    public final List<Index> getIndexes() {
+        return Collections.emptyList();
     }
 
     @Override
@@ -290,13 +276,15 @@ public abstract class QueryExpressionTable extends Table {
 
     @Override
     public final Index getScanIndex(SessionLocal session) {
-        return getBestPlanItem(session, null, null, -1, null, null).getIndex();
+        return getBestPlanItem(session, null, null, -1, null, null,
+                /* isSelectCommand */true).getIndex();
     }
 
     @Override
     public Index getScanIndex(SessionLocal session, int[] masks, TableFilter[] filters, int filter, //
             SortOrder sortOrder, AllColumnsForPlan allColumnsSet) {
-        return getBestPlanItem(session, masks, filters, filter, sortOrder, allColumnsSet).getIndex();
+        return getBestPlanItem(session, masks, filters, filter, sortOrder, allColumnsSet,
+                /* isSelectCommand */true).getIndex();
     }
 
     @Override
@@ -315,5 +303,12 @@ public abstract class QueryExpressionTable extends Table {
             }
         }
     }
+
+    /**
+     * Returns the scope of this table
+     *
+     * @return the scope of this table
+     */
+    public abstract QueryScope getQueryScope();
 
 }

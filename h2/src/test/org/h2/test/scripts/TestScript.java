@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -167,7 +167,7 @@ public class TestScript extends TestDb {
                 "corr",
                 "count",
                 "covar_pop", "covar_samp",
-                "envelope", "every", "histogram",
+                "envelope", "every", "gcd_agg", "histogram",
                 "json_arrayagg", "json_objectagg",
                 "listagg", "max", "min", "mode", "percentile", "rank",
                 "regr_avgx", "regr_avgy", "regr_count", "regr_intercept", "regr_r2", "regr_slope",
@@ -181,7 +181,7 @@ public class TestScript extends TestDb {
         for (String s : new String[] { "abs", "acos", "asin", "atan", "atan2",
                 "bitand", "bitcount", "bitget", "bitnot", "bitor", "bitxor", "ceil", "compress",
                 "cos", "cosh", "cot", "decrypt", "degrees", "encrypt", "exp",
-                "expand", "floor", "hash", "length", "log", "lshift", "mod", "ora-hash", "pi",
+                "expand", "floor", "gcd", "hash", "length", "log", "lshift", "mod", "ora-hash", "pi",
                 "power", "radians", "rand", "random-uuid", "rotate", "round",
                 "roundmagic", "rshift", "secure-rand", "sign", "sin", "sinh", "sqrt",
                 "tan", "tanh", "truncate", "zero" }) {
@@ -222,7 +222,7 @@ public class TestScript extends TestDb {
             testScript("functions/window/" + s + ".sql");
         }
         for (String s : new String[] { "at-time-zone", "boolean-test", "case", "concatenation", "conditions",
-                "data-change-delta-table", "field-reference", "help", "sequence", "set" }) {
+                "data-change-delta-table", "field-reference", "help", "invisible", "sequence", "set" }) {
             testScript("other/" + s + ".sql");
         }
         for (String s : new String[] { "comments", "identifiers" }) {
@@ -232,12 +232,15 @@ public class TestScript extends TestDb {
                 "type", "unique" }) {
             testScript("predicates/" + s + ".sql");
         }
-        for (String s : new String[] { "derived-column-names", "distinct", "joins", "query-optimisations", "select",
-                "table", "values", "window" }) {
+        for (String s : new String[] { "derived-column-names", "distinct", "duplicate-order-by", "joins",
+                "query-cache", "query-optimisations", "select", "table", "values", "window" }) {
             testScript("queries/" + s + ".sql");
         }
         testScript("other/two_phase_commit.sql");
         testScript("other/unique_include.sql");
+        if (!config.memory) {
+            testScript("persistent-only.sql");
+        }
 
         deleteDb("script");
         System.out.flush();
@@ -429,17 +432,18 @@ public class TestScript extends TestDb {
                 throw new AssertionError("expected '{', got " + param + " in " + sql);
             }
             try {
-                PreparedStatement prep = conn.prepareStatement(sql);
-                int count = 0;
-                while (true) {
-                    param = readLine();
-                    write(param);
-                    if (param.startsWith("}")) {
-                        break;
+                try(PreparedStatement prep = conn.prepareStatement(sql)) {
+                    int count = 0;
+                    while (true) {
+                        param = readLine();
+                        write(param);
+                        if (param.startsWith("}")) {
+                            break;
+                        }
+                        count += processPrepared(sql, prep, param);
                     }
-                    count += processPrepared(sql, prep, param);
+                    writeResult(sql, "update count: " + count, null);
                 }
-                writeResult(sql, "update count: " + count, null);
             } catch (SQLException e) {
                 writeException(sql, e);
             }
@@ -530,6 +534,9 @@ public class TestScript extends TestDb {
             } else {
                 int count = s.getUpdateCount();
                 writeResult(sql, count < 1 ? "ok" : "update count: " + count, null);
+            }
+            if (s != stat) {
+                s.close();
             }
         } catch (SQLException e) {
             writeException(sql, e);

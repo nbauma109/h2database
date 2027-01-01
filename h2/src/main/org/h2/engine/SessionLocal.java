@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -9,6 +9,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -26,6 +27,7 @@ import org.h2.command.CommandInterface;
 import org.h2.command.Parser;
 import org.h2.command.ParserBase;
 import org.h2.command.Prepared;
+import org.h2.command.QueryScope;
 import org.h2.command.ddl.Analyze;
 import org.h2.command.query.Query;
 import org.h2.constraint.Constraint;
@@ -72,7 +74,7 @@ import org.h2.value.lob.LobDataInMemory;
  * mode, this object resides on the server side and communicates with a
  * SessionRemote object on the client side.
  */
-public final class SessionLocal extends Session implements TransactionStore.RollbackListener {
+public final class SessionLocal extends Session implements TransactionStore.RollbackListener, Comparator<Value> {
 
     public enum State { INIT, RUNNING, BLOCKED, SLEEP, THROTTLED, SUSPENDED, CLOSED }
 
@@ -121,7 +123,7 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
 
     /**
      * The prefix of generated identifiers. It may not have letters, because
-     * they are case sensitive.
+     * they are case-sensitive.
      */
     private static final String SYSTEM_IDENTIFIER_PREFIX = "_";
     private static int nextSerialId;
@@ -147,6 +149,7 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
     private NetworkConnectionInfo networkConnectionInfo;
 
     private final ArrayList<Table> locks = Utils.newSmallArrayList();
+    private final Set<Table> updates = new HashSet<>();
     private boolean autoCommit = true;
     private Random random;
     private int lockTimeout;
@@ -174,6 +177,8 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
     private volatile long cancelAtNs;
     private final ValueTimestampTimeZone sessionStart;
     private Instant commandStartOrEnd;
+    private long statementModificationDataId;
+    private long statementSnapshotLogId;
     private ValueTimestampTimeZone currentTimestamp;
     private HashMap<String, Value> variables;
     private int queryTimeout;
@@ -186,6 +191,7 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
     private SmallLRUCache<String, Command> queryCache;
     private long modificationMetaID = -1;
     private int createViewLevel;
+    private int nonAdminViewLevel;
     private volatile SmallLRUCache<Object, QueryExpressionIndex> viewIndexCache;
     private HashMap<Object, QueryExpressionIndex> derivedTableIndexCache;
     private boolean lazyQueryExecution;
@@ -296,6 +302,34 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
         return createViewLevel != 0;
     }
 
+    /**
+     * This method is called before and after compiling the query of a view
+     * whose owner is not an admin and may be called recursively.
+     *
+     * @param compiling
+     *            {@code true} before compiling the query, {@code false} after
+     *            it
+     */
+    public void setCompilingNonAdminView(boolean compiling) {
+        nonAdminViewLevel += compiling ? 1 : -1;
+    }
+
+    /**
+     * Check that a function reserved for admins may be used in the statement
+     * being prepared. The user must be an admin, and the statement must not be
+     * the query of a view owned by a non-admin, because such a query is also
+     * compiled by the system session when the database is opened and runs with
+     * the rights of whoever reads the view.
+     *
+     * @throws DbException if the function may not be used
+     */
+    public void checkAdminFunction() {
+        user.checkAdmin();
+        if (nonAdminViewLevel != 0) {
+            throw DbException.get(ErrorCode.ADMIN_RIGHTS_REQUIRED);
+        }
+    }
+
     @Override
     public ArrayList<String> getClusterServers() {
         return new ArrayList<>();
@@ -339,7 +373,7 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
 
     /**
      * Get the value of the specified user defined variable. This method always
-     * returns a value; it returns ValueNull.INSTANCE if the variable doesn't
+     * returns a value; it returns {@code ValueNull.INSTANCE} if the variable doesn't
      * exist.
      *
      * @param name the variable name
@@ -354,7 +388,7 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
     /**
      * Get the list of variable names that are set for this session.
      *
-     * @return the list of names
+     * @return String[] of names
      */
     public String[] getVariableNames() {
         if (variables == null) {
@@ -445,7 +479,7 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
      * Add a local temporary index to this session.
      *
      * @param index the index to add
-     * @throws DbException if a index with this name already exists
+     * @throws DbException if an index with this name already exists
      */
     public void addLocalTempTableIndex(Index index) {
         if (localTempTableIndexes == null) {
@@ -464,6 +498,13 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
     public void removeLocalTempTableIndex(Index index) {
         if (localTempTableIndexes != null) {
             localTempTableIndexes.remove(index.getName());
+            // Wait for the metadata lock before taking the monitor on the
+            // database object. The removal of the meta row needs the metadata
+            // lock, and a session that holds the metadata lock itself needs
+            // this monitor before it can release it, so waiting under the
+            // monitor would invert the lock order and can only be resolved by
+            // the metadata lock timeout of the waiter.
+            database.lockMeta(this);
             synchronized (database) {
                 index.removeChildrenAndResources(this);
             }
@@ -521,6 +562,13 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
     void removeLocalTempTableConstraint(Constraint constraint) {
         if (localTempTableConstraints != null) {
             localTempTableConstraints.remove(constraint.getName());
+            // Wait for the metadata lock before taking the monitor on the
+            // database object. The removal of the meta row needs the metadata
+            // lock, and a session that holds the metadata lock itself needs
+            // this monitor before it can release it, so waiting under the
+            // monitor would invert the lock order and can only be resolved by
+            // the metadata lock timeout of the waiter.
+            database.lockMeta(this);
             synchronized (database) {
                 constraint.removeChildrenAndResources(this);
             }
@@ -547,13 +595,14 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
 
     public void setLockTimeout(int lockTimeout) {
         this.lockTimeout = lockTimeout;
-        if (hasTransaction()) {
-            transaction.setTimeoutMillis(lockTimeout);
+        Transaction tx = transaction;
+        if (tx != null) {
+            tx.setTimeoutMillis(lockTimeout);
         }
     }
 
     @Override
-    public CommandInterface prepareCommand(String sql, int fetchSize) {
+    public CommandInterface prepareCommand(String sql) {
         lock();
         try {
             return prepareLocal(sql);
@@ -570,7 +619,7 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
      * @return the prepared statement
      */
     public Prepared prepare(String sql) {
-        return prepare(sql, false, false);
+        return prepare(sql, false, false, null);
     }
 
     /**
@@ -580,12 +629,14 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
      * @param rightsChecked true if the rights have already been checked
      * @param literalsChecked true if the sql string has already been checked
      *            for literals (only used if ALLOW_LITERALS NONE is set).
+     * @param queryScope the scope of this query, or {@code null}
      * @return the prepared statement
      */
-    public Prepared prepare(String sql, boolean rightsChecked, boolean literalsChecked) {
+    public Prepared prepare(String sql, boolean rightsChecked, boolean literalsChecked, QueryScope queryScope) {
         Parser parser = new Parser(this);
         parser.setRightsChecked(rightsChecked);
         parser.setLiteralsChecked(literalsChecked);
+        parser.setQueryScope(queryScope);
         return parser.prepare(sql);
     }
 
@@ -594,12 +645,14 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
      * already checked.
      *
      * @param sql the SQL statement
+     * @param queryScope the scope of this query, or {@code null}
      * @return the prepared statement
      */
-    public Query prepareQueryExpression(String sql) {
+    public Query prepareQueryExpression(String sql, QueryScope queryScope) {
         Parser parser = new Parser(this);
         parser.setRightsChecked(true);
         parser.setLiteralsChecked(true);
+        parser.setQueryScope(queryScope);
         return parser.prepareQueryExpression(sql);
     }
 
@@ -677,18 +730,19 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
      */
     public void commit(boolean ddl) {
         beforeCommitOrRollback();
-        if (hasTransaction()) {
+        Transaction tx = transaction;
+        if (tx != null) {
             try {
                 markUsedTablesAsUpdated();
-                transaction.commit();
+                tx.commit();
+                markUsedTablesAsUpdated();
                 removeTemporaryLobs(true);
                 endTransaction();
             } finally {
                 transaction = null;
             }
             if (!ddl) {
-                // do not clean the temp tables if the last command was a
-                // create/drop
+                // do not clean the temp tables if the last command was a creation or drop
                 cleanTempTables(false);
                 if (autoCommitAtTransactionEnd) {
                     autoCommit = true;
@@ -699,12 +753,21 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
         }
     }
 
+    public void invalidateCachedResults(Table table) {
+        if (queryCache != null) {
+            for (Command command : queryCache.values()) {
+                command.invalidateCachedResult(table);
+            }
+        }
+    }
     private void markUsedTablesAsUpdated() {
         // TODO should not rely on locking
-        if (!locks.isEmpty()) {
-            for (Table t : locks) {
+        if (!updates.isEmpty()) {
+            long nextModificationDataId = database.getNextModificationDataId();
+            Table[] array = updates.toArray(new Table[0]);
+            for (Table t : array) {
                 if (t instanceof MVTable) {
-                    ((MVTable) t).commit();
+                    ((MVTable) t).setModificationDataId(nextModificationDataId);
                 }
             }
         }
@@ -712,7 +775,7 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
 
     private void analyzeTables() {
         // On rare occasions it can be called concurrently (i.e. from close())
-        // without proper locking, but instead of oversynchronizing
+        // without proper locking, but instead of over-synchronizing
         // we just skip this optional operation in such case
         if (tablesToAnalyze != null && isLockedByCurrentThread()) {
             // take a local copy and clear because in rare cases we can call
@@ -720,14 +783,21 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
             HashSet<Table> tablesToAnalyzeLocal = tablesToAnalyze;
             tablesToAnalyze = null;
             int rowCount = getDatabase().getSettings().analyzeSample / 10;
-            for (Table table : tablesToAnalyzeLocal) {
-                Analyze.analyzeTable(this, table, rowCount, false);
+            try {
+                for (Table table : tablesToAnalyzeLocal) {
+                    Analyze.analyzeTable(this, table, rowCount, false);
+                }
+                // table analysis opens a new transaction(s),
+                // so we need to commit afterward whatever leftovers might be
+                commit(true);
+            } catch (Throwable t) {
+                // failure is ignored, since it is an optional operation
+                getTrace().error(t, "Error analyzing tables");
+                rollback();
+            } finally {
+                // analyze can lock the meta
+                getDatabase().unlockMeta(this);
             }
-            // analyze can lock the meta
-            getDatabase().unlockMeta(this);
-            // table analysis opens a new transaction(s),
-            // so we need to commit afterwards whatever leftovers might be
-            commit(true);
         }
     }
 
@@ -771,12 +841,14 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
             }
             removeLobMap = null;
         }
+        updates.clear();
         unlockAll();
         if (idsToRelease != null) {
             getDatabase().releaseDatabaseObjectIds(idsToRelease);
             idsToRelease = null;
         }
-        if (hasTransaction() && !transaction.allowNonRepeatableRead()) {
+        Transaction tx = transaction;
+        if (tx != null && !tx.allowNonRepeatableRead()) {
             snapshotDataModificationId = getDatabase().getNextModificationDataId();
         }
     }
@@ -796,9 +868,7 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
      */
     public void rollback() {
         beforeCommitOrRollback();
-        if (hasTransaction()) {
-            rollbackTo(null);
-        }
+        rollbackTo(null);
         idsToRelease = null;
         cleanTempTables(false);
         if (autoCommitAtTransactionEnd) {
@@ -815,14 +885,16 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
      */
     public void rollbackTo(Savepoint savepoint) {
         int index = savepoint == null ? 0 : savepoint.logIndex;
-        if (hasTransaction()) {
+        Transaction tx = transaction;
+        if (tx != null) {
             markUsedTablesAsUpdated();
             if (savepoint == null) {
-                transaction.rollback();
+                tx.rollback();
                 transaction = null;
             } else {
-                transaction.rollbackToSavepoint(savepoint.transactionSavepoint);
+                tx.rollbackToSavepoint(savepoint.transactionSavepoint);
             }
+            markUsedTablesAsUpdated();
         }
         if (savepoints != null) {
             String[] names = savepoints.keySet().toArray(new String[0]);
@@ -836,7 +908,7 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
         }
 
         // Because cache may have captured query result (in Query.lastResult),
-        // which is based on data from uncommitted transaction.,
+        // which is based on data from uncommitted transaction.
         // It is not valid after rollback, therefore cache has to be cleared.
         if (queryCache != null) {
             queryCache.clear();
@@ -845,7 +917,8 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
 
     @Override
     public boolean hasPendingTransaction() {
-        return hasTransaction() && transaction.hasChanges() && transaction.getStatus() != Transaction.STATUS_PREPARED;
+        Transaction tx = transaction;
+        return containsUncommitted(tx) && tx.getStatus() != Transaction.STATUS_PREPARED;
     }
 
     /**
@@ -893,6 +966,7 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
 
                 // release any open table locks
                 if (hasPreparedTransaction()) {
+                    unlockAll();
                     removeLobMap = null;
                     endTransaction();
                 } else {
@@ -937,9 +1011,47 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
      * @param table to register
      */
     public void registerTableAsUpdated(Table table) {
+        if (updates.add(table)) {
+            invalidateCachedResults(table);
+        }
+    }
+
+    /**
+     * Keep the lock on the table across commits that nested statements
+     * perform. The table is removed from the list of locked tables without
+     * releasing the actual lock, so a commit issued by a nested statement of
+     * a DDL command does not release it. The caller must restore the table
+     * with {@link #restoreTableLock(Table)} before the current command
+     * finishes, but only if this method returned {@code true}.
+     *
+     * @param table the table whose lock should be kept
+     * @return whether the lock was registered and is kept
+     */
+    public boolean keepTableLock(Table table) {
+        return locks.remove(table);
+    }
+
+    /**
+     * Restore the lock on the table that was kept by
+     * {@link #keepTableLock(Table)}. The table is added to the list of locked
+     * tables again, so the next commit or rollback releases it.
+     *
+     * @param table the table whose lock should be restored
+     */
+    public void restoreTableLock(Table table) {
         if (!locks.contains(table)) {
             locks.add(table);
         }
+    }
+
+    /**
+     * Checks if table was updated within current transaction.
+     *
+     * @param table to check
+     * @return whether the table was updated within current transaction
+     */
+    public boolean isUpdatedInCurrentTransaction(Table table) {
+        return updates.contains(table);
     }
 
     /**
@@ -951,10 +1063,6 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
         locks.remove(t);
     }
 
-
-    private boolean hasTransaction() {
-        return transaction != null;
-    }
 
     private void unlockAll() {
         if (!locks.isEmpty()) {
@@ -968,7 +1076,6 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
         }
         Database.unlockMetaDebug(this);
         savepoints = null;
-        sessionStateChanged = true;
     }
 
     private void cleanTempTables(boolean closeSession) {
@@ -1088,12 +1195,13 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
     }
 
     /**
-     * Whether the session contains any uncommitted changes.
+     * Whether the transaction contains any uncommitted changes.
+     * @param tx to check
      *
      * @return true if yes
      */
-    public boolean containsUncommitted() {
-        return transaction != null && transaction.hasChanges();
+    private static boolean containsUncommitted(Transaction tx) {
+        return tx != null && tx.hasChanges();
     }
 
     /**
@@ -1503,7 +1611,7 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
                 break;
             }
             if (exclusive.isLockedByCurrentThread()) {
-                // if another connection is used within the connection
+                // if another connection is used within this session
                 break;
             }
             try {
@@ -1581,10 +1689,11 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
     }
 
     public Value getTransactionId() {
-        if (transaction == null || !transaction.hasChanges()) {
+        Transaction tx = transaction;
+        if (!containsUncommitted(tx)) {
             return ValueNull.INSTANCE;
         }
-        return ValueVarchar.get(Long.toString(transaction.getSequenceNum()));
+        return ValueVarchar.get(Long.toString(tx.getSequenceNum()));
     }
 
     /**
@@ -1665,7 +1774,9 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
                     break;
                 }
             }
+            statementModificationDataId = database.getModificationDataId();
             transaction.markStatementStart(maps);
+            statementSnapshotLogId = transaction.setSavepoint();
         }
         startStatement = -1;
         if (command != null) {
@@ -1682,15 +1793,29 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
         }
     }
 
+    /**
+     * Execute a referential action without changing the enclosing statement's
+     * snapshot or savepoint.
+     *
+     * @param prepared the referential action
+     */
+    public void executeReferentialAction(Prepared prepared) {
+        HashSet<DbObject> dependencies = new HashSet<>();
+        prepared.collectDependencies(dependencies);
+        HashSet<MVMap<Object, VersionedValue<Object>>> maps = new HashSet<>();
+        for (DbObject dependency : dependencies) {
+            if (dependency instanceof MVTable) {
+                addTableToDependencies((MVTable) dependency, maps);
+            }
+        }
+        getTransaction().executeWithStatementSnapshot(maps, prepared::update);
+    }
+
     private static void addTableToDependencies(MVTable table, HashSet<MVMap<Object,VersionedValue<Object>>> maps,
             HashSet<MVTable> processed) {
-        if (!processed.add(table)) {
-            return;
-        }
-        addTableToDependencies(table, maps);
-        ArrayList<Constraint> constraints = table.getConstraints();
-        if (constraints != null) {
-            for (Constraint constraint : constraints) {
+        if (processed.add(table)) {
+            addTableToDependencies(table, maps);
+            for (Constraint constraint : table.getConstraints()) {
                 Table ref = constraint.getTable();
                 if (ref != table && ref instanceof MVTable) {
                     addTableToDependencies((MVTable) ref, maps, processed);
@@ -1705,10 +1830,38 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
      */
     public void endStatement() {
         setCurrentCommand(null);
-        if (hasTransaction()) {
-            transaction.markStatementEnd();
+        Transaction tx = transaction;
+        if (tx != null) {
+            tx.markStatementEnd();
         }
         startStatement = -1;
+        statementModificationDataId = 0L;
+    }
+
+    /**
+     * Returns database data modification id on start of the current command.
+     *
+     * @return database data modification id on start of the current command
+     */
+    public long getStatementModificationDataId() {
+        long id = statementModificationDataId;
+        return id != 0L ? id : database.getModificationDataId();
+    }
+
+    /**
+     * Returns the undo log id of the current transaction, if the current
+     * statement sees all uncommitted changes of this transaction. The statement
+     * reads through a snapshot taken at its start, and doesn't see rows that
+     * the transaction changes after that. Row locks also advance the undo log
+     * id.
+     *
+     * @return the undo log id, which is 0 if the transaction has no uncommitted
+     *         changes, or -1 if the transaction has changed or locked rows
+     *         after the current statement took its snapshot
+     */
+    public long getOwnChangesLogId() {
+        long logId = getTransaction().setSavepoint();
+        return logId == statementSnapshotLogId ? logId : -1L;
     }
 
     /**
@@ -1761,7 +1914,8 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
     }
 
     public int getBlockingSessionId() {
-        return transaction == null ? 0 : transaction.getBlockerId();
+        Transaction tx = transaction;
+        return tx != null ? tx.getBlockerId() : 0;
     }
 
     @Override
@@ -1961,6 +2115,7 @@ public final class SessionLocal extends Session implements TransactionStore.Roll
      * @return 0 if both values are equal, -1 if the first value is smaller, and
      *         1 otherwise
      */
+    @Override
     public int compare(Value a, Value b) {
         return a.compareTo(b, this, getCompareMode());
     }

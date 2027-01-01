@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -16,6 +16,7 @@ import javax.management.MBeanInfo;
 import javax.management.MBeanOperationInfo;
 import javax.management.MBeanServer;
 import javax.management.ObjectName;
+import org.h2.api.ErrorCode;
 import org.h2.engine.Constants;
 import org.h2.test.TestBase;
 import org.h2.test.TestDb;
@@ -139,6 +140,17 @@ public class TestJmx extends TestDb {
 
         conn.close();
 
+        testNonAdmin(mbeanServer);
+    }
+
+    private void testNonAdmin(MBeanServer mbeanServer) throws Exception {
+        deleteDb("jmxRights");
+        try (Connection conn = getConnection("jmxRights")) {
+            conn.createStatement().execute("CREATE USER JOE PASSWORD 'joe'");
+            assertThrows(ErrorCode.ADMIN_RIGHTS_REQUIRED, () -> getConnection("jmxRights;jmx=true", "JOE", "joe"));
+            assertEquals(0, mbeanServer.queryNames(new ObjectName("org.h2:name=JMXRIGHTS,*"), null).size());
+        }
+        deleteDb("jmxRights");
     }
 
 }

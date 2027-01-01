@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -185,6 +185,17 @@ public class BuildBase {
      */
     protected final String javaExecutable = System.getProperty("java.home") +
             File.separator + "bin" + File.separator + "java";
+
+    /**
+     * Get the full path to a tool of the current JDK, for example javac. The
+     * build may run with a JDK that is not the first one in the path.
+     *
+     * @param name the name of the tool
+     * @return the full path to the tool
+     */
+    protected static String getJdkTool(String name) {
+        return System.getProperty("java.home") + File.separator + "bin" + File.separator + name;
+    }
 
     /**
      * The full path to the tools jar of the current JDK.
@@ -579,7 +590,7 @@ public class BuildBase {
      */
     protected void downloadUsingMaven(String target, String group,
             String artifact, String version, String sha1Checksum) {
-        String repoDir = "https://repo1.maven.org/maven2";
+        String repoDir = "https://repo.maven.apache.org/maven2";
         Path targetFile = Paths.get(target);
         if (Files.exists(targetFile)) {
             return;
@@ -933,7 +944,7 @@ public class BuildBase {
             result = (Integer) invoke(compile, instance, new Object[] { array });
         } catch (Exception e) {
             e.printStackTrace();
-            result = exec("javac", new StringList(array));
+            result = exec(getJdkTool("javac"), new StringList(array));
         } finally {
             System.setErr(old);
         }

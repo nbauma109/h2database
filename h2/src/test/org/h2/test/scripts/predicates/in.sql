@@ -1,4 +1,4 @@
--- Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+-- Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
 -- and the EPL 1.0 (https://h2database.com/html/license.html).
 -- Initial Developer: H2 Group
 --
@@ -201,8 +201,8 @@ create table test(v boolean) as (values unknown, true, false);
 > ok
 
 SELECT CASE WHEN NOT (false IN (null)) THEN false END;
-> NULL
-> ----
+> UNKNOWN
+> -------
 > null
 > rows: 1
 
@@ -238,8 +238,8 @@ drop table test;
 > ok
 
 SELECT CASE WHEN NOT (false IN (null)) THEN false END;
-> NULL
-> ----
+> UNKNOWN
+> -------
 > null
 > rows: 1
 
@@ -423,6 +423,146 @@ SELECT V, V IN (SELECT * FROM TEST) FROM (VALUES 1, 1000000000000) T(V);
 
 EXPLAIN SELECT V, V IN (SELECT * FROM TEST) FROM (VALUES 1, 1000000000000) T(V);
 >> SELECT "V", "V" IN( SELECT DISTINCT "PUBLIC"."TEST"."C" FROM "PUBLIC"."TEST" /* PUBLIC.TEST.tableScan */) FROM (VALUES (1), (1000000000000)) "T"("V") /* table scan */
+
+DROP TABLE TEST;
+> ok
+
+CREATE TABLE D(A INT, B INT, C INT);
+> ok
+
+CREATE INDEX D_IDX ON D(A DESC, B);
+> ok
+
+INSERT INTO D VALUES (1, 1, 1), (1, 2, 2), (2, 1, 4), (2, 2, 3);
+> update count: 4
+
+SELECT * FROM D WHERE (A, B) IN ((1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)) ORDER BY A DESC, B;
+> A B C
+> - - -
+> 2 1 4
+> 2 2 3
+> 1 1 1
+> 1 2 2
+> rows (ordered): 4
+
+EXPLAIN SELECT * FROM D WHERE (A, B) IN ((1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)) ORDER BY A DESC, B;
+>> SELECT "PUBLIC"."D"."A", "PUBLIC"."D"."B", "PUBLIC"."D"."C" FROM "PUBLIC"."D" /* PUBLIC.D_IDX: IN(ROW (1, 1), ROW (1, 2), ROW (1, 3), ROW (2, 1), ROW (2, 2), ROW (2, 3)) */ WHERE ROW ("A", "B") IN(ROW (1, 1), ROW (1, 2), ROW (1, 3), ROW (2, 1), ROW (2, 2), ROW (2, 3)) ORDER BY 1 DESC, 2 /* index sorted */
+
+SELECT * FROM D WHERE (A, B) IN ((1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)) ORDER BY A, B DESC;
+> A B C
+> - - -
+> 1 2 2
+> 1 1 1
+> 2 2 3
+> 2 1 4
+> rows (ordered): 4
+
+EXPLAIN SELECT * FROM D WHERE (A, B) IN ((1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)) ORDER BY A, B DESC;
+>> SELECT "PUBLIC"."D"."A", "PUBLIC"."D"."B", "PUBLIC"."D"."C" FROM "PUBLIC"."D" /* PUBLIC.D_IDX: IN(ROW (1, 1), ROW (1, 2), ROW (1, 3), ROW (2, 1), ROW (2, 2), ROW (2, 3)) */ WHERE ROW ("A", "B") IN(ROW (1, 1), ROW (1, 2), ROW (1, 3), ROW (2, 1), ROW (2, 2), ROW (2, 3)) ORDER BY 1, 2 DESC /* index sorted */
+
+
+SELECT * FROM D WHERE (A, B) IN ((1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)) ORDER BY A, B;
+> A B C
+> - - -
+> 1 1 1
+> 1 2 2
+> 2 1 4
+> 2 2 3
+> rows (ordered): 4
+
+EXPLAIN SELECT * FROM D WHERE (A, B) IN ((1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)) ORDER BY A, B;
+>> SELECT "PUBLIC"."D"."A", "PUBLIC"."D"."B", "PUBLIC"."D"."C" FROM "PUBLIC"."D" /* PUBLIC.D_IDX: IN(ROW (1, 1), ROW (1, 2), ROW (1, 3), ROW (2, 1), ROW (2, 2), ROW (2, 3)) */ WHERE ROW ("A", "B") IN(ROW (1, 1), ROW (1, 2), ROW (1, 3), ROW (2, 1), ROW (2, 2), ROW (2, 3)) ORDER BY 1, 2 /* index sorted: 1 of 2 columns */
+
+SELECT * FROM D WHERE A IN (1, 2) ORDER BY A DESC, B;
+> A B C
+> - - -
+> 2 1 4
+> 2 2 3
+> 1 1 1
+> 1 2 2
+> rows (ordered): 4
+
+EXPLAIN SELECT * FROM D WHERE A IN (1, 2) ORDER BY A DESC, B;
+>> SELECT "PUBLIC"."D"."A", "PUBLIC"."D"."B", "PUBLIC"."D"."C" FROM "PUBLIC"."D" /* PUBLIC.D_IDX: A IN(1, 2) */ WHERE "A" IN(1, 2) ORDER BY 1 DESC, 2 /* index sorted */
+
+SELECT * FROM D WHERE (A, C) IN ((1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)) ORDER BY A, B;
+> A B C
+> - - -
+> 1 1 1
+> 1 2 2
+> 2 2 3
+> rows (ordered): 3
+
+EXPLAIN SELECT * FROM D WHERE (A, C) IN ((1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)) ORDER BY A, B;
+>> SELECT "PUBLIC"."D"."A", "PUBLIC"."D"."B", "PUBLIC"."D"."C" FROM "PUBLIC"."D" /* PUBLIC.D_IDX: A IN(1, 1, 1, 2, 2, 2) */ WHERE ROW ("A", "C") IN(ROW (1, 1), ROW (1, 2), ROW (1, 3), ROW (2, 1), ROW (2, 2), ROW (2, 3)) ORDER BY 1, 2 /* index sorted: 1 of 2 columns */
+
+SELECT * FROM D WHERE (A, C) IN ((1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)) ORDER BY A, B DESC;
+> A B C
+> - - -
+> 1 2 2
+> 1 1 1
+> 2 2 3
+> rows (ordered): 3
+
+EXPLAIN SELECT * FROM D WHERE (A, C) IN ((1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)) ORDER BY A, B DESC;
+>> SELECT "PUBLIC"."D"."A", "PUBLIC"."D"."B", "PUBLIC"."D"."C" FROM "PUBLIC"."D" /* PUBLIC.D_IDX: A IN(1, 1, 1, 2, 2, 2) */ WHERE ROW ("A", "C") IN(ROW (1, 1), ROW (1, 2), ROW (1, 3), ROW (2, 1), ROW (2, 2), ROW (2, 3)) ORDER BY 1, 2 DESC /* index sorted */
+
+DROP TABLE D;
+> ok
+
+CREATE TABLE T1(C0 INT, C1 INT) AS VALUES (1, 1), (2, 2), (3, 3);
+> ok
+
+CREATE TABLE T2(C0 DOUBLE) AS VALUES 1.0, 0.5, 2.5;
+> ok
+
+SELECT COUNT(*) FROM T1 WHERE C0 IN (SELECT C0 FROM T2);
+> COUNT(*)
+> --------
+> 1
+> rows: 1
+
+SELECT COUNT(*) FROM T1 WHERE C0 IN (1.0, 0.5, 2.5);
+> COUNT(*)
+> --------
+> 1
+> rows: 1
+
+SELECT COUNT(*) FROM T1 WHERE C0 IN (1.0, 0.5, 2.5 + (RAND() * 0));
+> COUNT(*)
+> --------
+> 1
+> rows: 1
+
+SELECT COUNT(*) FROM T1 WHERE (C0, C1) IN ((1.0, 1.0), (0.5, 0.5), (2.5, 2.5));
+> COUNT(*)
+> --------
+> 1
+> rows: 1
+
+DROP TABLE T1, T2;
+> ok
+
+CREATE TABLE TEST(A INT, B INT, PRIMARY KEY(A, B));
+> ok
+
+INSERT INTO TEST VALUES (1, 1), (1, 2);
+> update count: 2
+
+SELECT B FROM TEST WHERE A IN (1, 2) ORDER BY A, B LIMIT 1;
+>> 1
+
+SELECT B FROM TEST WHERE A IN (SELECT X FROM SYSTEM_RANGE(1, 2)) ORDER BY A, B LIMIT 1;
+>> 1
+
+DELETE FROM TEST WHERE B = 2;
+> update count: 1
+
+SELECT B FROM TEST WHERE A IN (1, 2) ORDER BY A, B LIMIT 1;
+>> 1
+
+SELECT B FROM TEST WHERE A IN (SELECT X FROM SYSTEM_RANGE(1, 2)) ORDER BY A, B LIMIT 1;
+>> 1
 
 DROP TABLE TEST;
 > ok

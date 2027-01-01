@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -9,6 +9,7 @@ import static org.h2.engine.Constants.MEMORY_ARRAY;
 import static org.h2.engine.Constants.MEMORY_OBJECT;
 import static org.h2.engine.Constants.MEMORY_POINTER;
 import static org.h2.mvstore.DataUtils.PAGE_TYPE_LEAF;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
@@ -151,7 +152,7 @@ public abstract class Page<K,V> implements Cloneable {
      * @param map the map
      * @return the new page
      */
-    static <K,V> Page<K,V> createEmptyLeaf(MVMap<K,V> map) {
+    public static <K,V> Page<K,V> createEmptyLeaf(MVMap<K,V> map) {
         return createLeaf(map, map.getKeyType().createStorage(0),
                 map.getValueType().createStorage(0), PAGE_LEAF_MEMORY);
     }
@@ -413,6 +414,8 @@ public abstract class Page<K,V> implements Cloneable {
         return res;
     }
 
+    abstract int calculateTraversalIndex(K key);
+
     /**
      * Split the page. This modifies the current page.
      *
@@ -460,6 +463,16 @@ public abstract class Page<K,V> implements Cloneable {
         System.arraycopy(keys, 0, newKeys, 0, keyCount);
         System.arraycopy(extraKeys, 0, newKeys, keyCount, extraKeyCount);
         keys = newKeys;
+    }
+
+    /**
+     * Create copy of this page with specified entries removed.
+     *
+     * @param positionsToRemove bit set of positions to remove
+     * @return modified copy of this page
+     */
+    public Page<K,V> remove(long positionsToRemove) {
+        throw new UnsupportedOperationException();
     }
 
     /**
@@ -828,17 +841,58 @@ public abstract class Page<K,V> implements Cloneable {
     /**
      * Amount of used disk space in persistent case including child pages.
      *
+     * @param approximate
+     *            {@code true} to return quick approximation
+     *
      * @return amount of used disk space in persistent case
      */
-    public long getDiskSpaceUsed() {
-        long r = 0;
-        if (isPersistent()) {
-            r += diskSpaceUsed;
-            if (!isLeaf()) {
-                for (int i = 0; i < getRawChildPageCount(); i++) {
+    public final long getDiskSpaceUsed(boolean approximate) {
+        return isPersistent() //
+                ? approximate ? getDiskSpaceUsedApproximation(3, false) : getDiskSpaceUsedAccurate()
+                : 0L;
+    }
+
+    private long getDiskSpaceUsedAccurate() {
+        long r = diskSpaceUsed;
+        if (!isLeaf()) {
+            for (int i = 0, l = getRawChildPageCount(); i < l; i++) {
+                long pos = getChildPagePos(i);
+                if (pos != 0) {
+                    r += getChildPage(i).getDiskSpaceUsedAccurate();
+                }
+            }
+        }
+        return r;
+    }
+
+    private long getDiskSpaceUsedApproximation(int maxLevel, boolean f) {
+        long r = diskSpaceUsed;
+        if (!isLeaf()) {
+            int l = getRawChildPageCount();
+            if (--maxLevel == 0 && l > 4) {
+                if (f) {
+                    for (int i = 0; i < l; i++) {
+                        long pos = getChildPagePos(i);
+                        if (pos != 0) {
+                            r += getChildPage(i).getDiskSpaceUsedApproximation(maxLevel, f) * l;
+                            break;
+                        }
+                    }
+                } else {
+                    for (int i = l; --i >= 0;) {
+                        long pos = getChildPagePos(i);
+                        if (pos != 0) {
+                            r += getChildPage(i).getDiskSpaceUsedApproximation(maxLevel, f) * l;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (int i = 0; i < l; i++) {
                     long pos = getChildPagePos(i);
                     if (pos != 0) {
-                        r += getChildPage(i).getDiskSpaceUsed();
+                        r += getChildPage(i).getDiskSpaceUsedApproximation(maxLevel, f);
+                        f = !f;
                     }
                 }
             }
@@ -958,6 +1012,15 @@ public abstract class Page<K,V> implements Cloneable {
     }
 
     /**
+     * Determine whether this page and page provided share the same set of keys.
+     * @param page to compare keys with
+     * @return true if keys are the same
+     */
+    final boolean sameKeys(Page<K, V> page) {
+        return keys == page.keys;
+    }
+
+    /**
      * Create an array of page references.
      *
      * @param <K> the key class
@@ -981,15 +1044,29 @@ public abstract class Page<K,V> implements Cloneable {
         @SuppressWarnings("rawtypes")
         static final PageReference EMPTY = new PageReference<>(null, 0, 0);
 
+        @SuppressWarnings("rawtypes")
+        private static final AtomicReferenceFieldUpdater<PageReference, Page> PAGE =
+                AtomicReferenceFieldUpdater.newUpdater(PageReference.class, Page.class, "page");
+
         /**
          * The position, if known, or 0.
+         * <p>
+         * Always stamped with the saved position (by {@link #resetPos()}) before
+         * {@link #page} is cleared, and never reset to 0 afterwards.
          */
         private long pos;
 
         /**
          * The page, if in memory, or null.
+         * <p>
+         * Cleared with a release write and read with an acquire read, because a tree
+         * traversal reads {@link #pos} only when this field is null, and such traversal
+         * run concurrently with the serialization thread clearing it. The release/acquire
+         * pair is what publishes {@link #pos}: without it a reader may observe
+         * {@code page == null} together with a stale {@code pos == 0} and fail with
+         * "Position 0" although the tree is consistent.
          */
-        private Page<K,V> page;
+        private volatile Page<K,V> page;
 
         /**
          * The descendant count for this child page.
@@ -1023,8 +1100,9 @@ public abstract class Page<K,V> implements Cloneable {
             this.count = count;
         }
 
+        @SuppressWarnings("unchecked")
         public Page<K,V> getPage() {
-            return page;
+            return (Page<K,V>) page;
         }
 
         /**
@@ -1033,13 +1111,15 @@ public abstract class Page<K,V> implements Cloneable {
          * Reference is cleared only if corresponding page was already saved on a disk.
          */
         void clearPageReference() {
-            if (page != null) {
-                page.releaseSavedPages();
-                assert page.isSaved() || !page.isComplete();
-                if (page.isSaved()) {
-                    assert pos == page.getPos();
-                    assert count == page.getTotalCount() : count + " != " + page.getTotalCount();
-                    page = null;
+            Page<K,V> p = page;
+            if (p != null) {
+                p.releaseSavedPages();
+                if (p.isSaved()) {
+                    assert pos == p.getPos();
+                    assert count == p.getTotalCount() : count + " != " + p.getTotalCount();
+                    // 'pos' was stamped by resetPos() earlier on this thread; the release
+                    // write below publishes it to any reader that observes the cleared page
+                    PAGE.lazySet(this, null);
                 }
             }
         }
@@ -1115,8 +1195,10 @@ public abstract class Page<K,V> implements Cloneable {
             Page<K,V> page = ref.getPage();
             if(page == null) {
                 page = map.readPage(ref.getPos());
-                assert ref.getPos() == page.getPos();
-                assert ref.count == page.getTotalCount();
+                // in recovery mode a page that cannot be read is replaced by
+                // an empty leaf that was never saved
+                assert !page.isSaved() || ref.getPos() == page.getPos();
+                assert !page.isSaved() || ref.count == page.getTotalCount();
             }
             return page;
         }
@@ -1129,6 +1211,15 @@ public abstract class Page<K,V> implements Cloneable {
         @Override
         public V getValue(int index) {
             throw new UnsupportedOperationException();
+        }
+
+        @Override
+        int calculateTraversalIndex(K key) {
+            int index = binarySearch(key);
+            if (++index < 0) {
+                index = -index;
+            }
+            return index;
         }
 
         @Override
@@ -1467,6 +1558,11 @@ public abstract class Page<K,V> implements Cloneable {
         }
 
         @Override
+        int calculateTraversalIndex(K key) {
+            return binarySearch(key);
+        }
+
+        @Override
         public Page<K,V> split(int at) {
             assert !isSaved();
             int b = getKeyCount() - at;
@@ -1498,6 +1594,27 @@ public abstract class Page<K,V> implements Cloneable {
             if(isPersistent()) {
                 recalculateMemory();
             }
+        }
+
+        @Override
+        public Page<K,V> remove(long positionsToRemove) {
+            assert positionsToRemove != 0;
+            int keyCount = getKeyCount() - Long.bitCount(positionsToRemove);
+            if (keyCount == 0) {
+                return map.createEmptyLeaf();
+            }
+            K[] newKeys = createKeyStorage(keyCount);
+            V[] newValues = values == null ? null : createValueStorage(keyCount);
+            for(int src = 0, dst = 0; dst < keyCount; ++src, positionsToRemove >>>= 1) {
+                if ((positionsToRemove & 1L) == 0) {
+                    newKeys[dst] = getKey(src);
+                    if (newValues != null) {
+                        newValues[dst] = values[src];
+                    }
+                    ++dst;
+                }
+            }
+            return createLeaf(map, newKeys, newValues, 0);
         }
 
         @Override
@@ -1594,7 +1711,7 @@ public abstract class Page<K,V> implements Cloneable {
         protected void readPayLoad(ByteBuffer buff) {
             int keyCount = getKeyCount();
             values = createValueStorage(keyCount);
-            map.getValueType().read(buff, values, getKeyCount());
+            map.getValueType().read(buff, values, keyCount);
         }
 
         @Override

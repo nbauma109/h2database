@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -119,7 +119,10 @@ public class TestPreparedStatement extends TestDb {
         testMultipleStatements(conn);
         testParameterInSubquery(conn);
         testAfterRollback(conn);
+        testIndexConditionParameterType(conn);
         testUnnestWithArrayParameter(conn);
+        testDateTimeWithParameter(conn);
+        testFetchSize(conn);
         conn.close();
         testPreparedStatementWithLiteralsNone();
         testPreparedStatementWithIndexedParameterAndLiteralsNone();
@@ -917,11 +920,25 @@ public class TestPreparedStatement extends TestDb {
         prep.setInt(1, 2);
         prep.setString(2, "[1]");
         prep.executeUpdate();
+        prep.setInt(1, 3);
+        prep.setString(2, null);
+        prep.executeUpdate();
+        prep = conn.prepareStatement("INSERT INTO TEST VALUES (?, ?)");
+        prep.setInt(1, 4);
+        prep.setObject(2, "[1]", H2Type.JSON);
+        prep.executeUpdate();
+        prep.setInt(1, 5);
+        prep.setObject(2, null, H2Type.JSON);
+        prep.executeUpdate();
         try (ResultSet rs = stat.executeQuery("SELECT J FROM TEST ORDER BY ID")) {
             assertTrue(rs.next());
             assertEquals("\"[1]\"", rs.getString(1));
-            assertTrue(rs.next());
-            assertEquals("[1]", rs.getString(1));
+            for (int i = 0; i < 2; i++) {
+                assertTrue(rs.next());
+                assertEquals("[1]", rs.getString(1));
+                assertTrue(rs.next());
+                assertEquals(null, rs.getString(1));
+            }
             assertFalse(rs.next());
         }
         stat.execute("DROP TABLE TEST");
@@ -1149,7 +1166,7 @@ public class TestPreparedStatement extends TestDb {
         stat.execute("CREATE TABLE T_DECIMAL_10" +
                 "(ID INT PRIMARY KEY,V DECIMAL(20,10))");
         stat.execute("CREATE TABLE T_DATETIME" +
-                "(ID INT PRIMARY KEY,V DATETIME)");
+                "(ID INT PRIMARY KEY,V TIMESTAMP)");
         stat.execute("CREATE TABLE T_BIGINT" +
                 "(ID INT PRIMARY KEY,V DECIMAL(30,0))");
         prep = conn.prepareStatement("INSERT INTO T_INT VALUES(?,?)",
@@ -1782,6 +1799,46 @@ public class TestPreparedStatement extends TestDb {
         }
     }
 
+    private void testIndexConditionParameterType(Connection conn) throws SQLException {
+        Statement stat = conn.createStatement();
+        stat.execute("CREATE TABLE TEST(ID INT PRIMARY KEY, V VARCHAR(10), W VARCHAR(10))");
+        stat.execute("INSERT INTO TEST SELECT X, X, X FROM SYSTEM_RANGE(1, 100)");
+        stat.execute("INSERT INTO TEST VALUES (101, '007', '007')");
+        stat.execute("CREATE INDEX TEST_V_IDX ON TEST(V)");
+        stat.execute("CREATE INDEX TEST_W_V_IDX ON TEST(W, V)");
+        // INTEGER values are compared with VARCHAR values as numbers, '007' = 7
+        String[] queries = { "SELECT COUNT(*) FROM TEST WHERE V = ?", "SELECT COUNT(*) FROM TEST WHERE V IN (?)",
+                "SELECT COUNT(*) FROM TEST WHERE V = ANY(?)", "SELECT COUNT(*) FROM TEST WHERE V >= ? AND V <= ?",
+                "SELECT COUNT(*) FROM TEST WHERE (W, V) IN ((?, ?))" };
+        for (String sql : queries) {
+            try (PreparedStatement prep = conn.prepareStatement(sql)) {
+                int parameterCount = prep.getParameterMetaData().getParameterCount();
+                for (int i = 1; i <= 100; i++) {
+                    for (int p = 1; p <= parameterCount; p++) {
+                        prep.setInt(p, i);
+                    }
+                    assertEquals(sql + " with " + i, i == 7 ? 2 : 1, getSingleInt(prep));
+                    if (parameterCount == 1) {
+                        if (sql.contains("ANY")) {
+                            prep.setObject(1, new Integer[] { i });
+                            assertEquals(sql + " with ARRAY[" + i + ']', i == 7 ? 2 : 1, getSingleInt(prep));
+                        }
+                        prep.setString(1, Integer.toString(i));
+                        assertEquals(sql + " with '" + i + '\'', 1, getSingleInt(prep));
+                    }
+                }
+            }
+        }
+        stat.execute("DROP TABLE TEST");
+    }
+
+    private static int getSingleInt(PreparedStatement prep) throws SQLException {
+        try (ResultSet rs = prep.executeQuery()) {
+            rs.next();
+            return rs.getInt(1);
+        }
+    }
+
     private void testUnnestWithArrayParameter(Connection conn) throws SQLException {
         PreparedStatement prep = conn.prepareStatement(
                 "SELECT * FROM ("
@@ -1796,6 +1853,38 @@ public class TestPreparedStatement extends TestDb {
             }
             assertFalse(rs.next());
         }
+        prep = conn.prepareStatement(
+                "SELECT ARRAY_AGG(V) FROM UNNEST(ARRAY[CAST(? AS INTEGER), CAST(? AS INTEGER)]) T(V)");
+        prep.setInt(1, 1);
+        prep.setInt(2, 2);
+        ResultSet rs = prep.executeQuery();
+        assertTrue(rs.next());
+        assertEquals(new Integer[] { 1, 2 }, rs.getObject(1, Integer[].class));
+    }
+
+    private void testDateTimeWithParameter(Connection conn) throws SQLException {
+        Statement stat = conn.createStatement();
+        stat.execute("CREATE TABLE TEST(ID BIGINT PRIMARY KEY, T TIMESTAMP WITH TIME ZONE) "
+                + "AS VALUES (1, CURRENT_TIMESTAMP)");
+        PreparedStatement prep = conn.prepareStatement("SELECT T = ANY(SELECT CAST(? AS TIMESTAMP)) FROM TEST");
+        // not now(): the clock of Java 8 has only millisecond precision
+        prep.setObject(1, LocalDateTime.now().minusDays(1));
+        ResultSet rs = prep.executeQuery();
+        assertTrue(rs.next());
+        assertFalse(rs.getBoolean(1));
+        stat.execute("DROP TABLE TEST");
+    }
+
+    private void testFetchSize(Connection conn) throws SQLException {
+        if (!config.networked) {
+            return;
+        }
+        PreparedStatement prep = conn.prepareStatement("SELECT * FROM SYSTEM_RANGE(1, 20)");
+        prep.setFetchSize(10);
+        ResultSet rs = prep.executeQuery();
+        assertEquals(10, rs.getFetchSize());
+        rs.close();
+        prep.close();
     }
 
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -260,7 +260,7 @@ public class JdbcUtils {
      *
      * @param driver the driver class name
      * @param url the database URL
-     * @param user the user name
+     * @param user the username
      * @param password the password
      * @return the database connection
      * @throws SQLException on failure
@@ -275,7 +275,7 @@ public class JdbcUtils {
      *
      * @param driver the driver class name
      * @param url the database URL
-     * @param user the user name or {@code null}
+     * @param user the username or {@code null}
      * @param password the password or {@code null}
      * @param networkConnectionInfo the network connection information, or {@code null}
      * @param forbidCreation whether database creation is forbidden
@@ -372,7 +372,7 @@ public class JdbcUtils {
      * the connection info if set, or the default serializer.
      *
      * @param obj the object to serialize
-     * @param javaObjectSerializer the object serializer (may be null)
+     * @param javaObjectSerializer the object serializer (might be null)
      * @return the byte array
      */
     public static byte[] serialize(Object obj, JavaObjectSerializer javaObjectSerializer) {
@@ -397,7 +397,7 @@ public class JdbcUtils {
      * specified by the connection info.
      *
      * @param data the byte array
-     * @param javaObjectSerializer the object serializer (may be null)
+     * @param javaObjectSerializer the object serializer (might be null)
      * @return the object
      * @throws DbException if serialization fails
      */
@@ -409,27 +409,33 @@ public class JdbcUtils {
             if (serializer != null) {
                 return serializer.deserialize(data);
             }
-            ByteArrayInputStream in = new ByteArrayInputStream(data);
-            ObjectInputStream is;
-            if (SysProperties.USE_THREAD_CONTEXT_CLASS_LOADER) {
-                final ClassLoader loader = Thread.currentThread().getContextClassLoader();
-                is = new ObjectInputStream(in) {
-                    @Override
-                    protected Class<?> resolveClass(ObjectStreamClass desc)
-                            throws IOException, ClassNotFoundException {
-                        try {
-                            return Class.forName(desc.getName(), true, loader);
-                        } catch (ClassNotFoundException e) {
-                            return super.resolveClass(desc);
-                        }
-                    }
-                };
-            } else {
-                is = new ObjectInputStream(in);
+            try (ObjectInputStream is = createObjectInputStream(new ByteArrayInputStream(data))) {
+                // Creates a filter: Allow specific class, allow java.base classes, reject everything else
+                DeserializationFilter.apply(is,
+                        SysProperties.ALLOWED_CLASSES.trim().replaceAll("\\s*,\\s*", ";") + ";!*");
+                return is.readObject();
             }
-            return is.readObject();
         } catch (Throwable e) {
             throw DbException.get(ErrorCode.DESERIALIZATION_FAILED_1, e, e.toString());
+        }
+    }
+
+    private static ObjectInputStream createObjectInputStream(ByteArrayInputStream in) throws IOException {
+        if (SysProperties.USE_THREAD_CONTEXT_CLASS_LOADER) {
+            final ClassLoader loader = Thread.currentThread().getContextClassLoader();
+            return new ObjectInputStream(in) {
+                @Override
+                protected Class<?> resolveClass(ObjectStreamClass desc)
+                        throws IOException, ClassNotFoundException {
+                    try {
+                        return Class.forName(desc.getName(), true, loader);
+                    } catch (ClassNotFoundException e) {
+                        return super.resolveClass(desc);
+                    }
+                }
+            };
+        } else {
+            return new ObjectInputStream(in);
         }
     }
 
@@ -747,7 +753,7 @@ public class JdbcUtils {
     }
 
     /**
-     * Check is the SQL string starts with a prefix (case insensitive).
+     * Check is the SQL string starts with a prefix (case-insensitive).
      *
      * @param sql the SQL statement
      * @param builtIn the prefix

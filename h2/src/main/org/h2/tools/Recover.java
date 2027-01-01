@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -55,9 +55,16 @@ import org.h2.util.StringUtils;
 import org.h2.util.TempFileDeleter;
 import org.h2.util.Tool;
 import org.h2.value.CompareMode;
+import org.h2.value.TypeInfo;
 import org.h2.value.Value;
+import org.h2.value.ValueBinary;
 import org.h2.value.ValueCollectionBase;
+import org.h2.value.ValueInteger;
+import org.h2.value.ValueJavaObject;
 import org.h2.value.ValueLob;
+import org.h2.value.ValueJson;
+import org.h2.value.ValueNull;
+import org.h2.value.ValueVarbinary;
 import org.h2.value.lob.LobData;
 import org.h2.value.lob.LobDataDatabase;
 
@@ -68,15 +75,17 @@ public class Recover extends Tool implements DataHandler {
 
     private String databaseName;
     private int storageId;
-    private String storageName;
-    private int recordLength;
+    String storageName;
+    int recordLength;
     private int valueId;
-    private boolean trace;
+    boolean trace;
     private ArrayList<MetaRecord> schema;
     private HashSet<Integer> objectIdSet;
     private HashMap<Integer, String> tableMap;
+    private HashMap<Integer, String> tableSqlMap;
     private HashMap<String, String> columnTypeMap;
     private boolean lobMaps;
+
 
     /**
      * Options are case sensitive.
@@ -99,8 +108,14 @@ public class Recover extends Tool implements DataHandler {
      * @throws SQLException on failure
      */
     public static void main(String... args) throws SQLException {
+        System.setProperty("h2.maxOpenTransactions", "65535");
         new Recover().runTool(args);
     }
+
+    /**
+     * Creates default instance
+     */
+    public Recover() {}
 
     /**
      * Dumps the contents of a database file to a human readable text file. This
@@ -201,13 +216,13 @@ public class Recover extends Tool implements DataHandler {
         return new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
     }
 
-    private void trace(String message) {
+    void trace(String message) {
         if (trace) {
             out.println(message);
         }
     }
 
-    private void traceError(String message, Throwable t) {
+    void traceError(String message, Throwable t) {
         out.println(message + ": " + t.toString());
         if (trace) {
             t.printStackTrace(out);
@@ -249,7 +264,7 @@ public class Recover extends Tool implements DataHandler {
         }
     }
 
-    private PrintWriter getWriter(String fileName, String suffix) {
+    PrintWriter getWriter(String fileName, String suffix) {
         fileName = fileName.substring(0, fileName.length() - 3);
         String outputFile = fileName + suffix;
         trace("Created file: " + outputFile);
@@ -261,7 +276,7 @@ public class Recover extends Tool implements DataHandler {
         }
     }
 
-    private void getSQL(StringBuilder builder, String column, Value v) {
+    void getSQL(StringBuilder builder, String column, Value v) {
         if (v instanceof ValueLob) {
             ValueLob lob = (ValueLob) v;
             LobData lobData = lob.getLobData();
@@ -289,11 +304,24 @@ public class Recover extends Tool implements DataHandler {
                 builder.append('(').append(id).append(", ").append(precision).append(')');
                 return;
             }
+            if (v.getValueType() == Value.BLOB) {
+                columnTypeMap.put(column, "BLOB");
+            }
+        } else if (v instanceof ValueVarbinary || v instanceof ValueBinary) {
+            // a VARCHAR column would convert the bytes to text and back
+            columnTypeMap.put(column, "VARBINARY");
+        } else if (v instanceof ValueJavaObject) {
+            columnTypeMap.put(column, "JAVA_OBJECT");
+        } else if (v instanceof ValueJson) {
+            columnTypeMap.put(column, "JSON");
+        } else if (v instanceof ValueInteger) {
+            // ENUM values are stored as INTEGER ordinals
+            columnTypeMap.put(column, "INTEGER");
         }
         v.getSQL(builder, HasSQL.NO_CASTS);
     }
 
-    private void setDatabaseName(String name) {
+    void setDatabaseName(String name) {
         databaseName = name;
     }
 
@@ -305,8 +333,20 @@ public class Recover extends Tool implements DataHandler {
         resetSchema();
         setDatabaseName(fileName.substring(0, fileName.length() -
                 Constants.SUFFIX_MV_FILE.length()));
+        dumpMVStore(writer, fileName);
+    }
+
+    /**
+     * Writes the LOB maps, the layout, the meta data, the types and the
+     * tables of the MVStore file, after the header written by the caller.
+     *
+     * @param writer the script writer
+     * @param fileName the name of the MVStore file
+     */
+    void dumpMVStore(PrintWriter writer, String fileName) {
         try (MVStore mv = new MVStore.Builder().
-                fileName(fileName).recoveryMode().readOnly().open()) {
+                fileName(fileName).recoveryMode().readOnly().
+                backgroundExceptionHandler((t, e) -> writeError(writer, e)).open()) {
             dumpLobMaps(writer, mv);
             writer.println("-- Layout");
             dumpLayout(writer, mv);
@@ -377,6 +417,7 @@ public class Recover extends Tool implements DataHandler {
                             builder.setLength(0);
                             getSQL(builder, columnName, values[valueId]);
                         }
+                        setColumnTypes(dataMap, values);
                         createTemporaryTable(writer);
                         init = true;
                     }
@@ -403,21 +444,71 @@ public class Recover extends Tool implements DataHandler {
         }
     }
 
-    private static void dumpLayout(PrintWriter writer, MVStore mv) {
+    /**
+     * Sets the types of the columns with arrays or rows and of the columns
+     * that are null in the first row. An array or row type must cover the
+     * values of all rows, so rows are read until each column has a value that
+     * is not an array or row, or to the end if a column has arrays, rows or
+     * only nulls. Other columns get the type of their first value that is not
+     * null.
+     *
+     * @param dataMap the map with the rows
+     * @param firstRow the values of the first row
+     */
+    private void setColumnTypes(TransactionMap<?, ?> dataMap, Value[] firstRow) {
+        boolean[] done = new boolean[recordLength];
+        int remaining = recordLength;
+        for (int i = 0; i < recordLength; i++) {
+            Value v = firstRow[i];
+            if (v != ValueNull.INSTANCE && !(v instanceof ValueCollectionBase)) {
+                done[i] = true;
+                remaining--;
+            }
+        }
+        TypeInfo[] types = new TypeInfo[recordLength];
+        StringBuilder builder = new StringBuilder();
+        for (Iterator<?> it = dataMap.keyIterator(null); remaining > 0 && it.hasNext();) {
+            Object value = dataMap.get(it.next());
+            Value[] values = value instanceof Row ? ((Row) value).getValueList()
+                    : ((ValueCollectionBase) value).getList();
+            for (int i = 0; i < recordLength; i++) {
+                if (done[i]) {
+                    continue;
+                }
+                Value v = values[i];
+                if (v instanceof ValueCollectionBase) {
+                    types[i] = types[i] == null ? v.getType() : TypeInfo.getHigherType(types[i], v.getType());
+                } else if (v != ValueNull.INSTANCE && types[i] == null) {
+                    builder.setLength(0);
+                    getSQL(builder, storageName + "." + i, v);
+                    done[i] = true;
+                    remaining--;
+                }
+            }
+        }
+        for (int i = 0; i < recordLength; i++) {
+            if (types[i] != null) {
+                columnTypeMap.put(storageName + "." + i,
+                        types[i].getSQL(new StringBuilder(), HasSQL.DEFAULT_SQL_FLAGS).toString());
+            }
+        }
+    }
+
+    static void dumpLayout(PrintWriter writer, MVStore mv) {
         Map<String, String> layout = mv.getLayoutMap();
         for (Entry<String, String> e : layout.entrySet()) {
             writer.println("-- " + e.getKey() + " = " + e.getValue());
         }
     }
 
-    private static void dumpMeta(PrintWriter writer, MVStore mv) {
+    static void dumpMeta(PrintWriter writer, MVStore mv) {
         MVMap<String, String> meta = mv.getMetaMap();
         for (Entry<String, String> e : meta.entrySet()) {
             writer.println("-- " + e.getKey() + " = " + e.getValue());
         }
     }
 
-    private static void dumpTypes(PrintWriter writer, MVStore mv) {
+    static void dumpTypes(PrintWriter writer, MVStore mv) {
         MVMap.Builder<String, DataType<?>> builder = new MVMap.Builder<String, DataType<?>>()
                                                 .keyType(StringDataType.INSTANCE)
                                                 .valueType(new MetaType<>(null, null));
@@ -427,7 +518,7 @@ public class Recover extends Tool implements DataHandler {
         }
     }
 
-    private void dumpLobMaps(PrintWriter writer, MVStore mv) {
+    void dumpLobMaps(PrintWriter writer, MVStore mv) {
         lobMaps = mv.hasMap("lobData");
         if (!lobMaps) {
             return;
@@ -484,13 +575,13 @@ public class Recover extends Tool implements DataHandler {
         }
     }
 
-    private String setStorage(int storageId) {
+    String setStorage(int storageId) {
         this.storageId = storageId;
         this.storageName = "O_" + Integer.toString(storageId).replace('-', 'M');
         return storageName;
     }
 
-    private void writeMetaRow(Row r) {
+    void writeMetaRow(Row r) {
         MetaRecord meta = new MetaRecord(r);
         int objectType = meta.getObjectType();
         if (objectType == DbObject.INDEX && meta.getSQL().startsWith("CREATE PRIMARY KEY ")) {
@@ -499,17 +590,19 @@ public class Recover extends Tool implements DataHandler {
         schema.add(meta);
         if (objectType == DbObject.TABLE_OR_VIEW) {
             tableMap.put(meta.getId(), extractTableOrViewName(meta.getSQL()));
+            tableSqlMap.put(meta.getId(), meta.getSQL());
         }
     }
 
-    private void resetSchema() {
+    void resetSchema() {
         schema = new ArrayList<>();
         objectIdSet = new HashSet<>();
         tableMap = new HashMap<>();
+        tableSqlMap = new HashMap<>();
         columnTypeMap = new HashMap<>();
     }
 
-    private void writeSchemaSET(PrintWriter writer) {
+    void writeSchemaSET(PrintWriter writer) {
         writer.println("---- Schema SET ----");
         for (MetaRecord m : schema) {
             if (m.getObjectType() == DbObject.SETTING) {
@@ -519,7 +612,7 @@ public class Recover extends Tool implements DataHandler {
         }
     }
 
-    private void writeSchema(PrintWriter writer) {
+    void writeSchema(PrintWriter writer) {
         writer.println("---- Schema ----");
         Collections.sort(schema);
         for (MetaRecord m : schema) {
@@ -560,7 +653,7 @@ public class Recover extends Tool implements DataHandler {
                 if (isLobTable(name)) {
                     continue;
                 }
-                writer.println("INSERT INTO " + name + " SELECT * FROM " + storageName + ";");
+                writer.println(getInsertSQL(name, tableSqlMap.get(objectId), storageName) + ";");
             }
         }
         for (Integer objectId : objectIdSet) {
@@ -604,7 +697,7 @@ public class Recover extends Tool implements DataHandler {
         return false;
     }
 
-    private void createTemporaryTable(PrintWriter writer) {
+    void createTemporaryTable(PrintWriter writer) {
         if (!objectIdSet.contains(storageId)) {
             objectIdSet.add(storageId);
             writer.write("CREATE TABLE ");
@@ -623,6 +716,80 @@ public class Recover extends Tool implements DataHandler {
             writer.println(");");
             writer.flush();
         }
+    }
+
+    /**
+     * Returns the statement that copies the rows of a temporary table into the
+     * recovered table. Generated columns are left out, identity columns keep
+     * their values.
+     *
+     * @param name the name of the table
+     * @param createSQL the CREATE TABLE statement of the table
+     * @param storageName the name of the temporary table
+     * @return the INSERT statement
+     */
+    static String getInsertSQL(String name, String createSQL, String storageName) {
+        String selectAll = " SELECT * FROM " + storageName;
+        int start = createSQL == null ? -1 : createSQL.indexOf("(\n    ");
+        int end = start < 0 ? -1 : createSQL.indexOf("\n)", start);
+        if (end < 0) {
+            return "INSERT INTO " + name + selectAll;
+        }
+        // column definitions are separated with ",\n    ", line feeds in
+        // identifiers and literals are escaped
+        String[] definitions = createSQL.substring(start + 6, end).split(",\n    ");
+        StringBuilder columns = new StringBuilder(), values = new StringBuilder();
+        boolean generated = false, identity = false;
+        for (int i = 0; i < definitions.length; i++) {
+            String definition = definitions[i];
+            StringBuilder unquoted = new StringBuilder();
+            int columnNameEnd = -1;
+            char quote = 0;
+            for (int j = 0, l = definition.length(); j < l; j++) {
+                char ch = definition.charAt(j);
+                if (quote != 0) {
+                    if (ch == quote) {
+                        quote = 0;
+                    }
+                } else if (ch == '"' || ch == '\'') {
+                    // a doubled quote is read as two quoted parts
+                    quote = ch;
+                } else {
+                    if (ch == ' ' && columnNameEnd < 0) {
+                        columnNameEnd = j;
+                    }
+                    unquoted.append(ch);
+                }
+            }
+            if (columnNameEnd < 0) {
+                return "INSERT INTO " + name + selectAll;
+            }
+            String text = unquoted.toString();
+            if (text.contains(" GENERATED ALWAYS AS (")) {
+                generated = true;
+                continue;
+            }
+            if (text.contains(" GENERATED ALWAYS AS IDENTITY")) {
+                identity = true;
+            }
+            if (columns.length() > 0) {
+                columns.append(", ");
+                values.append(", ");
+            }
+            columns.append(definition, 0, columnNameEnd);
+            values.append('C').append(i);
+        }
+        StringBuilder builder = new StringBuilder("INSERT INTO ").append(name);
+        if (generated) {
+            builder.append('(').append(columns).append(')');
+        }
+        if (identity) {
+            builder.append(" OVERRIDING SYSTEM VALUE");
+        }
+        if (generated) {
+            return builder.append(" SELECT ").append(values).append(" FROM ").append(storageName).toString();
+        }
+        return builder.append(selectAll).toString();
     }
 
     private static String extractTableOrViewName(String sql) {
@@ -660,7 +827,7 @@ public class Recover extends Tool implements DataHandler {
     }
 
 
-    private void writeError(PrintWriter writer, Throwable e) {
+    void writeError(PrintWriter writer, Throwable e) {
         if (writer != null) {
             writer.println("// error: " + e);
         }

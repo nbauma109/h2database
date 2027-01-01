@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -15,6 +15,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Random;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -67,6 +68,7 @@ public class TestMultiThread extends TestDb implements Runnable {
         testConcurrentUpdate();
         testConcurrentUpdate2();
         testCheckConstraint();
+        testOptimizeReuseResults();
     }
 
     private void testConcurrentSchemaChange() throws Exception {
@@ -390,20 +392,24 @@ public class TestMultiThread extends TestDb implements Runnable {
 
     private final class ConcurrentUpdate2 extends Thread {
         private final String column;
+        private final CountDownLatch latch;
 
         Throwable exception;
 
-        ConcurrentUpdate2(String column) {
+        ConcurrentUpdate2(String column, CountDownLatch latch) {
             this.column = column;
+            this.latch = latch;
         }
 
         @Override
         public void run() {
             try (Connection c = getConnection("concurrentUpdate2;LOCK_TIMEOUT=10000")) {
                 PreparedStatement ps = c.prepareStatement("UPDATE TEST SET V = ? WHERE " + column + " = ?");
-                for (int test = 0; test < 1000; test++) {
+                latch.countDown();
+                latch.await();
+                for (int test = 1; test < 1000; test++) {
                     for (int i = 0; i < 16; i++) {
-                        ps.setInt(1, test);
+                        ps.setInt(1, "A".equals(column) ? -test : test);
                         ps.setInt(2, i);
                         assertEquals(16, ps.executeUpdate());
                     }
@@ -428,8 +434,9 @@ public class TestMultiThread extends TestDb implements Runnable {
                     ps.executeUpdate();
                 }
             }
-            ConcurrentUpdate2 a = new ConcurrentUpdate2("A");
-            ConcurrentUpdate2 b = new ConcurrentUpdate2("B");
+            CountDownLatch latch = new CountDownLatch(2);
+            ConcurrentUpdate2 a = new ConcurrentUpdate2("A", latch);
+            ConcurrentUpdate2 b = new ConcurrentUpdate2("B", latch);
             a.start();
             b.start();
             a.join();
@@ -498,6 +505,48 @@ public class TestMultiThread extends TestDb implements Runnable {
             assertFalse(error.get());
         } finally {
             deleteDb("checkConstraint");
+        }
+    }
+
+    private void testOptimizeReuseResults() throws Exception {
+        deleteDb("testOptimizeReuseResults");
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (Connection c1 = getConnection("testOptimizeReuseResults");
+                Connection c2 = getConnection("testOptimizeReuseResults")) {
+            try (Statement stat = c1.createStatement()) {
+                stat.execute("CREATE TABLE TEST(ID BIGINT PRIMARY KEY, DATA INT)");
+                stat.execute("INSERT INTO TEST VALUES (1, 0)");
+            }
+            PreparedStatement prepUpdate = c1.prepareStatement("UPDATE TEST SET DATA = ? WHERE ID = 1");
+            PreparedStatement prepSelect = c2.prepareStatement("SELECT DATA FROM TEST WHERE ID = 1");
+            loop: for (int i = 1; i <= 1_000; i++) {
+                int v = i;
+                executor.execute(() -> testOptimizeReuseResultsSet(c1, prepUpdate, v));
+                long n = System.nanoTime();
+                int count = 0;
+                while ((System.nanoTime() - n) < 2_000_000_000L) {
+                    try (ResultSet rs = prepSelect.executeQuery()) {
+                        assertTrue(rs.next());
+                        if (rs.getInt(1) == v) {
+                            continue loop;
+                        }
+                        count++;
+                    }
+                }
+                fail("Error on iteration " + v + " after " + count + " attempts");
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        deleteDb("testOptimizeReuseResults");
+    }
+
+    private void testOptimizeReuseResultsSet(Connection c, PreparedStatement prepUpdate, int value) {
+        try {
+            prepUpdate.setInt(1, value);
+            assertEquals(1, prepUpdate.executeUpdate());
+        } catch (SQLException e) {
+            throw new RuntimeException(e);
         }
     }
 

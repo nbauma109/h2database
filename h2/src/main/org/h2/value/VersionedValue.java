@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -11,7 +11,10 @@ package org.h2.value;
  * Also for uncommitted values it contains operationId - a combination of
  * transactionId and logId.
  */
-public class VersionedValue<T> {
+public abstract class VersionedValue<T> {
+
+    public static final long NO_ENTRY_ID = -1L;
+    public static final long NO_OPERATION_ID = 0L;
 
     protected VersionedValue() {}
 
@@ -20,7 +23,11 @@ public class VersionedValue<T> {
     }
 
     public long getOperationId() {
-        return 0L;
+        return NO_OPERATION_ID;
+    }
+
+    public long getEntryId() {
+        return NO_ENTRY_ID;
     }
 
     @SuppressWarnings("unchecked")

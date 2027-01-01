@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -132,7 +132,7 @@ public class SelectUnion extends Query {
         }
         int columnCount = left.getColumnCount();
         if (session.isLazyQueryExecution() && unionType == UnionType.UNION_ALL && !distinct &&
-                sort == null && !randomAccessResult && forUpdate == null &&
+                sort == null && inPredicateSortTypes == null && forUpdate == null &&
                 offset == 0 && !fetchPercent && !withTies && isReadOnly()) {
             // limit 0 means no rows
             if (fetch != 0) {
@@ -164,6 +164,7 @@ public class SelectUnion extends Query {
         case INTERSECT:
             left.setDistinctIfPossible();
             right.setDistinctIfPossible();
+            result.setDistinct();
             break;
         default:
             throw DbException.getInternalError("type=" + unionType);
@@ -291,6 +292,13 @@ public class SelectUnion extends Query {
     }
 
     @Override
+    public void setSession(SessionLocal currentSession) {
+        super.setSession(currentSession);
+        left.setSession(currentSession);
+        right.setSession(currentSession);
+    }
+
+    @Override
     public ForUpdate getForUpdate() {
         return forUpdate;
     }
@@ -303,9 +311,9 @@ public class SelectUnion extends Query {
     }
 
     @Override
-    public void mapColumns(ColumnResolver resolver, int level) {
-        left.mapColumns(resolver, level);
-        right.mapColumns(resolver, level);
+    public void mapColumns(ColumnResolver resolver, int level, boolean outer) {
+        left.mapColumns(resolver, level, outer);
+        right.mapColumns(resolver, level, outer);
     }
 
     @Override
@@ -336,8 +344,9 @@ public class SelectUnion extends Query {
     }
 
     @Override
-    public String getPlanSQL(int sqlFlags) {
-        StringBuilder builder = new StringBuilder().append('(').append(left.getPlanSQL(sqlFlags)).append(')');
+    public StringBuilder getPlanSQL(StringBuilder builder, int sqlFlags) {
+        writeWithList(builder, sqlFlags);
+        left.getPlanSQL(builder.append('('), sqlFlags).append(')');
         switch (unionType) {
         case UNION_ALL:
             builder.append("\nUNION ALL\n");
@@ -354,12 +363,12 @@ public class SelectUnion extends Query {
         default:
             throw DbException.getInternalError("type=" + unionType);
         }
-        builder.append('(').append(right.getPlanSQL(sqlFlags)).append(')');
+        right.getPlanSQL(builder.append('('), sqlFlags).append(')');
         appendEndOfQueryToSQL(builder, sqlFlags, expressions.toArray(new Expression[0]));
         if (forUpdate != null) {
             forUpdate.getSQL(builder, sqlFlags);
         }
-        return builder.toString();
+        return builder;
     }
 
     @Override
@@ -381,7 +390,11 @@ public class SelectUnion extends Query {
 
     @Override
     public boolean allowGlobalConditions() {
-        return left.allowGlobalConditions() && right.allowGlobalConditions();
+        // Adding a global condition to a query with an offset or a fetch limit would
+        // change which rows are selected into the result, so it is not allowed, the
+        // same way as in a plain SELECT
+        return offsetExpr == null && fetchExpr == null && left.allowGlobalConditions()
+                && right.allowGlobalConditions();
     }
 
     @Override

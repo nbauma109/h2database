@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -69,6 +69,11 @@ public class TableFilter implements ColumnResolver {
     private final Table table;
     private final Select select;
     private String alias;
+
+    /**
+     * The synonym the table was referenced through, or {@code null}.
+     */
+    private TableSynonym synonym;
     private Index index;
     private final IndexHints indexHints;
     private int[] masks;
@@ -126,7 +131,10 @@ public class TableFilter implements ColumnResolver {
      */
     private LinkedHashMap<Column, Column> commonJoinColumns;
 
-    private TableFilter commonJoinColumnsFilter;
+    /**
+     * Table filters of replacement columns of common join columns.
+     */
+    private HashMap<Column, TableFilter> commonJoinColumnsFilters;
     private ArrayList<Column> commonJoinColumnsToExclude;
     private boolean foundOne;
     private Expression fullCondition;
@@ -138,6 +146,13 @@ public class TableFilter implements ColumnResolver {
      * columns.
      */
     private LinkedHashMap<Column, String> derivedColumnMap;
+
+    /**
+     * Filters of a parenthesized joined table with a correlation name. The
+     * correlation name is an alias of the whole joined result, so this array
+     * contains all filters of the joined table including this one.
+     */
+    private TableFilter[] joinedTableFilters;
 
     /**
      * Create a new table filter object.
@@ -175,10 +190,6 @@ public class TableFilter implements ColumnResolver {
         return orderInFrom;
     }
 
-    public IndexCursor getIndexCursor() {
-        return cursor;
-    }
-
     @Override
     public Select getSelect() {
         return select;
@@ -211,7 +222,7 @@ public class TableFilter implements ColumnResolver {
      * @return the best plan item
      */
     public PlanItem getBestPlanItem(SessionLocal s, TableFilter[] filters, int filter,
-            AllColumnsForPlan allColumnsSet) {
+            AllColumnsForPlan allColumnsSet, boolean isSelectCommand) {
         PlanItem item1 = null;
         SortOrder sortOrder = null;
         if (select != null) {
@@ -222,7 +233,7 @@ public class TableFilter implements ColumnResolver {
             item1.setIndex(table.getScanIndex(s, null, filters, filter,
                     sortOrder, allColumnsSet));
             item1.cost = item1.getIndex().getCost(s, null, filters, filter,
-                    sortOrder, allColumnsSet);
+                    sortOrder, allColumnsSet, isSelectCommand);
         }
         int len = table.getColumns().length;
         int[] masks = new int[len];
@@ -232,13 +243,25 @@ public class TableFilter implements ColumnResolver {
                     masks = null;
                     break;
                 }
-                int id = condition.getColumn().getColumnId();
-                if (id >= 0) {
-                    masks[id] |= condition.getMask(indexConditions);
+                if (condition.isCompoundColumns()) {
+                    // Set the op mask in case of compound columns as well.
+                    Column[] columns = condition.getColumns();
+                    for (Column column : columns) {
+                        int id = column.getColumnId();
+                        if (id >= 0) {
+                            masks[id] |= condition.getMask(indexConditions);
+                        }
+                    }
+                }
+                else {
+                    int id = condition.getColumn().getColumnId();
+                    if (id >= 0) {
+                        masks[id] |= condition.getMask(indexConditions);
+                    }
                 }
             }
         }
-        PlanItem item = table.getBestPlanItem(s, masks, filters, filter, sortOrder, allColumnsSet);
+        PlanItem item = table.getBestPlanItem(s, masks, filters, filter, sortOrder, allColumnsSet, isSelectCommand);
         item.setMasks(masks);
         // The more index conditions, the earlier the table.
         // This is to ensure joins without indexes run quickly:
@@ -251,7 +274,7 @@ public class TableFilter implements ColumnResolver {
 
         if (nestedJoin != null) {
             setEvaluatable(true);
-            item.setNestedJoinPlan(nestedJoin.getBestPlanItem(s, filters, filter, allColumnsSet));
+            item.setNestedJoinPlan(nestedJoin.getBestPlanItem(s, filters, filter, allColumnsSet, isSelectCommand));
             // TODO optimizer: calculate cost of a join: should use separate
             // expected row number and lookup cost
             item.cost += item.cost * item.getNestedJoinPlan().cost;
@@ -261,7 +284,7 @@ public class TableFilter implements ColumnResolver {
             do {
                 filter++;
             } while (filters[filter] != join);
-            item.setJoinPlan(join.getBestPlanItem(s, filters, filter, allColumnsSet));
+            item.setJoinPlan(join.getBestPlanItem(s, filters, filter, allColumnsSet, isSelectCommand));
             // TODO optimizer: calculate cost of a join: should use separate
             // expected row number and lookup cost
             item.cost += item.cost * item.getJoinPlan().cost;
@@ -280,7 +303,7 @@ public class TableFilter implements ColumnResolver {
             // this will result in an exception later on
             return;
         }
-        setIndex(item.getIndex());
+        setIndex(item.getIndex(), false);
         masks = item.getMasks();
         if (nestedJoin != null) {
             if (item.getNestedJoinPlan() != null) {
@@ -303,7 +326,7 @@ public class TableFilter implements ColumnResolver {
      */
     private void setScanIndexes() {
         if (index == null) {
-            setIndex(table.getScanIndex(session));
+            setIndex(table.getScanIndex(session), false);
         }
         if (join != null) {
             join.setScanIndexes();
@@ -320,14 +343,55 @@ public class TableFilter implements ColumnResolver {
     public void prepare() {
         // forget all unused index conditions
         // the indexConditions list may be modified here
+        boolean compoundIndexConditionFound = false;
         for (int i = 0; i < indexConditions.size(); i++) {
             IndexCondition condition = indexConditions.get(i);
             if (!condition.isAlwaysFalse()) {
-                Column col = condition.getColumn();
-                if (col.getColumnId() >= 0) {
-                    if (index.getColumnIndex(col) < 0) {
+                if (compoundIndexConditionFound) {
+                    // A compound index condition is already found. We cannot use other indexes with it, so removing
+                    // everything else. The compound condition was added first.
+                    // See: ConditionIn#createIndexConditions(SessionLocal, TableFilter)
+                    indexConditions.remove(i);
+                    i--;
+                } else if (condition.isCompoundColumns()) {
+                    if ( index.getIndexType().isScan() ) {
+                        // This is only a pseudo index.
                         indexConditions.remove(i);
                         i--;
+                        continue;
+                    }
+                    // Checking the columns match with the index.
+                    if (IndexCursor.canUseIndexForIn(index, condition.getColumns())) {
+                        // The condition uses the exact columns in the right order.
+                        compoundIndexConditionFound = true;
+                        continue;
+                    }
+                    // Trying to fix the order of the condition columns.
+                    IndexCondition fixedCondition = condition.cloneWithIndexColumns(index);
+                    if (fixedCondition != null) {
+                        indexConditions.set(i, fixedCondition);
+                        compoundIndexConditionFound = true;
+                        continue;
+                    }
+                    // Index condition cannot be used.
+                    indexConditions.remove(i);
+                    i--;
+                } else {
+                    Column col = condition.getColumn();
+                    if (col.getColumnId() >= 0) {
+                        int columnIndex = index.getColumnIndex(col);
+                        if (columnIndex == 0) {
+                            // The first column of the index always matches.
+                            continue;
+                        }
+                        if (columnIndex < 0 || condition.getCompareType() == Comparison.IN_LIST
+                                && IndexCursor.getInColumnPosition(index, col, indexConditions) < 0) {
+                            // The index does not contain the column, or this is an IN() condition which can be used
+                            // only if all index columns before the searched one are restricted by X=? conditions.
+                            // See: IndexCursor#getInColumnPosition(Index, Column, ArrayList)
+                            indexConditions.remove(i);
+                            i--;
+                        }
                     }
                 }
             }
@@ -528,6 +592,15 @@ public class TableFilter implements ColumnResolver {
     }
 
     /**
+     * Returns whether an alias was specified explicitly.
+     *
+     * @return {@code true} if an alias was specified
+     */
+    public boolean hasAlias() {
+        return alias != null;
+    }
+
+    /**
      * Get the table alias name. If no alias is specified, the table name is
      * returned.
      *
@@ -538,7 +611,45 @@ public class TableFilter implements ColumnResolver {
         if (alias != null) {
             return alias;
         }
+        if (synonym != null) {
+            return synonym.getName();
+        }
         return table.getName();
+    }
+
+    /**
+     * Set the synonym the table was referenced through.
+     *
+     * @param synonym the synonym, or {@code null}
+     */
+    public void setSynonym(TableSynonym synonym) {
+        this.synonym = synonym;
+    }
+
+    /**
+     * Returns the synonym the table was referenced through, if it is not
+     * hidden by an alias.
+     *
+     * @return the synonym, or {@code null}
+     */
+    public TableSynonym getSynonym() {
+        return alias == null ? synonym : null;
+    }
+
+    /**
+     * Returns whether the specified qualifiers name the table of this filter
+     * when it was referenced through a synonym without an alias. Such column
+     * references are also accepted, but references with the synonym name
+     * take precedence.
+     *
+     * @param database the database
+     * @param schemaName the schema name, or {@code null}
+     * @param tableName the table name
+     * @return whether the qualifiers name the table behind the synonym
+     */
+    public boolean isSynonymTarget(Database database, String schemaName, String tableName) {
+        return alias == null && synonym != null && database.equalsIdentifiers(tableName, table.getName())
+                && (schemaName == null || database.equalsIdentifiers(schemaName, table.getSchema().getName()));
     }
 
     /**
@@ -583,7 +694,6 @@ public class TableFilter implements ColumnResolver {
      */
     public void addJoin(TableFilter filter, boolean outer, Expression on) {
         if (on != null) {
-            on.mapColumns(this, 0, Expression.MAP_INITIAL);
             TableFilterVisitor visitor = new MapColumnsVisitor(on);
             visit(visitor);
             filter.visit(visitor);
@@ -595,7 +705,7 @@ public class TableFilter implements ColumnResolver {
                 filter.visit(JOI_VISITOR);
             }
             if (on != null) {
-                filter.mapAndAddFilter(on);
+                filter.addFilter(on);
             }
         } else {
             join.addJoin(filter, outer, on);
@@ -612,18 +722,40 @@ public class TableFilter implements ColumnResolver {
     }
 
     /**
-     * Map the columns and add the join condition.
+     * Add the join condition.
      *
      * @param on the condition
      */
-    public void mapAndAddFilter(Expression on) {
-        on.mapColumns(this, 0, Expression.MAP_INITIAL);
+    public void addFilter(Expression on) {
         addFilterCondition(on, true);
+        if (join != null) {
+            join.addFilter(on);
+        }
+    }
+
+    /**
+     * Map the columns to the given column resolver.
+     *
+     * @param resolver
+     *            the resolver
+     * @param level
+     *            the subquery level (0 is the top level query, 1 is the first
+     *            subquery level)
+     * @param outer
+     *            whether this method was called from the outer query
+     */
+    public void mapColumns(ColumnResolver resolver, int level, boolean outer) {
+        if (!outer && joinOuter) {
+            return;
+        }
+        if (joinCondition != null) {
+            joinCondition.mapColumns(resolver, level, Expression.MAP_INITIAL);
+        }
         if (nestedJoin != null) {
-            on.mapColumns(nestedJoin, 0, Expression.MAP_INITIAL);
+            nestedJoin.mapColumns(resolver, level, outer);
         }
         if (join != null) {
-            join.mapAndAddFilter(on);
+            join.mapColumns(resolver, level, outer);
         }
     }
 
@@ -716,30 +848,26 @@ public class TableFilter implements ColumnResolver {
             }
             return builder;
         }
-        if (table instanceof TableView && ((TableView) table).isRecursive()) {
-            table.getSchema().getSQL(builder, sqlFlags).append('.');
-            ParserUtil.quoteIdentifier(builder, table.getName(), sqlFlags);
-        } else {
-            table.getSQL(builder, sqlFlags);
-        }
+        table.getSQL(builder, sqlFlags);
         if (table instanceof TableView && ((TableView) table).isInvalid()) {
             throw DbException.get(ErrorCode.VIEW_IS_INVALID_2, table.getName(), "not compiled");
         }
-        if (alias != null) {
+        if (alias == null && synonym != null) {
+            builder.append(' ');
+            ParserUtil.quoteIdentifier(builder, synonym.getName(), sqlFlags);
+        } else if (alias != null) {
             builder.append(' ');
             ParserUtil.quoteIdentifier(builder, alias, sqlFlags);
             if (derivedColumnMap != null) {
-                builder.append('(');
-                boolean f = false;
-                for (String name : derivedColumnMap.values()) {
-                    if (f) {
-                        builder.append(", ");
-                    }
-                    f = true;
-                    ParserUtil.quoteIdentifier(builder, name, sqlFlags);
-                }
-                builder.append(')');
+                appendDerivedColumnNames(builder, sqlFlags);
             }
+        } else if (derivedColumnMap != null) {
+            // A member of a parenthesized joined table with a correlation
+            // name and a derived column list; the names are re-parsed as a
+            // derived column list of an alias equal to the table name.
+            builder.append(' ');
+            ParserUtil.quoteIdentifier(builder, table.getName(), sqlFlags);
+            appendDerivedColumnNames(builder, sqlFlags);
         }
         if (indexHints != null) {
             builder.append(" USE INDEX (");
@@ -814,17 +942,17 @@ public class TableFilter implements ColumnResolver {
         return masks;
     }
 
-    public ArrayList<IndexCondition> getIndexConditions() {
-        return indexConditions;
-    }
-
     public Index getIndex() {
         return index;
     }
 
-    public void setIndex(Index index) {
+    public boolean isIndexReverse() {
+        return cursor.isReverse();
+    }
+
+    public void setIndex(Index index, boolean reverse) {
         this.index = index;
-        cursor.setIndex(index);
+        cursor.setIndex(index, reverse);
     }
 
     public void setUsed(boolean used) {
@@ -922,7 +1050,7 @@ public class TableFilter implements ColumnResolver {
     @Override
     public String getSchemaName() {
         if (alias == null && !(table instanceof VirtualTable)) {
-            return table.getSchema().getName();
+            return (synonym != null ? synonym.getSchema() : table.getSchema()).getName();
         }
         return null;
     }
@@ -956,6 +1084,40 @@ public class TableFilter implements ColumnResolver {
     @Override
     public boolean hasDerivedColumnList() {
         return derivedColumnMap != null;
+    }
+
+    private StringBuilder appendDerivedColumnNames(StringBuilder builder, int sqlFlags) {
+        builder.append('(');
+        boolean f = false;
+        for (String name : derivedColumnMap.values()) {
+            if (f) {
+                builder.append(", ");
+            }
+            f = true;
+            ParserUtil.quoteIdentifier(builder, name, sqlFlags);
+        }
+        return builder.append(')');
+    }
+
+    /**
+     * Set the filters of a parenthesized joined table that has a correlation
+     * name. Must include this filter itself.
+     *
+     * @param joinedTableFilters all filters of the joined table
+     */
+    public void setJoinedTableFilters(TableFilter[] joinedTableFilters) {
+        this.joinedTableFilters = joinedTableFilters;
+    }
+
+    /**
+     * Returns the filters of a parenthesized joined table that has a
+     * correlation name, or {@code null} if this filter is not such a filter.
+     *
+     * @return all filters of the joined table including this one, or
+     *         {@code null}
+     */
+    public TableFilter[] getJoinedTableFilters() {
+        return joinedTableFilters;
     }
 
     /**
@@ -1105,11 +1267,10 @@ public class TableFilter implements ColumnResolver {
     public void addCommonJoinColumns(Column leftColumn, Column replacementColumn, TableFilter replacementFilter) {
         if (commonJoinColumns == null) {
             commonJoinColumns = new LinkedHashMap<>();
-            commonJoinColumnsFilter = replacementFilter;
-        } else {
-            assert commonJoinColumnsFilter == replacementFilter;
+            commonJoinColumnsFilters = new HashMap<>();
         }
         commonJoinColumns.put(leftColumn, replacementColumn);
+        commonJoinColumnsFilters.put(leftColumn, replacementFilter);
     }
 
     /**
@@ -1135,12 +1296,15 @@ public class TableFilter implements ColumnResolver {
     }
 
     /**
-     * Returns common join columns table filter.
+     * Returns the table filter of the replacement column of the specified
+     * common join column.
      *
-     * @return common join columns table filter, or {@code null}
+     * @param leftColumn
+     *            the column on the left side
+     * @return the table filter of the replacement column
      */
-    public TableFilter getCommonJoinColumnsFilter() {
-        return commonJoinColumnsFilter;
+    public TableFilter getCommonJoinColumnsFilter(Column leftColumn) {
+        return commonJoinColumnsFilters.get(leftColumn);
     }
 
     /**
@@ -1157,24 +1321,6 @@ public class TableFilter implements ColumnResolver {
     @Override
     public int hashCode() {
         return hashCode;
-    }
-
-    /**
-     * Are there any index conditions that involve IN(...).
-     *
-     * @return whether there are IN(...) comparisons
-     */
-    public boolean hasInComparisons() {
-        for (IndexCondition cond : indexConditions) {
-            int compareType = cond.getCompareType();
-            switch (compareType) {
-            case Comparison.IN_LIST:
-            case Comparison.IN_ARRAY:
-            case Comparison.IN_QUERY:
-                return true;
-            }
-        }
-        return false;
     }
 
     public TableFilter getNestedJoin() {
@@ -1214,11 +1360,11 @@ public class TableFilter implements ColumnResolver {
      * Returns whether this is a table filter with implicit DUAL table for a
      * SELECT without a FROM clause.
      *
-     * @return whether this is a table filter with implicit DUAL table
+     * @return false if this is a table filter with implicit DUAL table, true otherwise
      */
-    public boolean isNoFromClauseFilter() {
-        return table instanceof DualTable && join == null && nestedJoin == null
-                && joinCondition == null && filterCondition == null;
+    public boolean hasFromClause() {
+        return !(table instanceof DualTable && join == null && nestedJoin == null
+                && joinCondition == null && filterCondition == null);
     }
 
     /**

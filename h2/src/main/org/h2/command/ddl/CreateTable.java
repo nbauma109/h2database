@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -134,25 +134,7 @@ public class CreateTable extends CommandWithColumns {
             createConstraints();
             HashSet<DbObject> set = new HashSet<>();
             table.addDependencies(set);
-            for (DbObject obj : set) {
-                if (obj == table) {
-                    continue;
-                }
-                if (obj.getType() == DbObject.TABLE_OR_VIEW) {
-                    if (obj instanceof Table) {
-                        Table t = (Table) obj;
-                        if (t.getId() > table.getId()) {
-                            throw DbException.get(
-                                    ErrorCode.FEATURE_NOT_SUPPORTED_1,
-                                    "Table depends on another table " +
-                                    "with a higher ID: " + t +
-                                    ", this is currently not supported, " +
-                                    "as it would prevent the database from " +
-                                    "being re-opened");
-                        }
-                    }
-                }
-            }
+            checkNoDependencyOnHigherId(table, set);
             if (asQuery != null && !withNoData) {
                 insertAsData(isSessionTemporary, db, table);
             }
@@ -169,6 +151,36 @@ public class CreateTable extends CommandWithColumns {
             throw e;
         }
         return 0;
+    }
+
+    /**
+     * Check that the table does not depend on a table or view with a higher
+     * id. Such a table could not be created when the database is opened again,
+     * because tables are created in the order of their ids.
+     *
+     * @param table the table
+     * @param dependencies the objects the table depends on
+     */
+    static void checkNoDependencyOnHigherId(Table table, Iterable<DbObject> dependencies) {
+        for (DbObject obj : dependencies) {
+            if (obj == table) {
+                continue;
+            }
+            if (obj.getType() == DbObject.TABLE_OR_VIEW) {
+                if (obj instanceof Table) {
+                    Table t = (Table) obj;
+                    if (t.getId() > table.getId()) {
+                        throw DbException.get(
+                                ErrorCode.FEATURE_NOT_SUPPORTED_1,
+                                "Table depends on another table " +
+                                "with a higher ID: " + t +
+                                ", this is currently not supported, " +
+                                "as it would prevent the database from " +
+                                "being re-opened");
+                    }
+                }
+            }
+        }
     }
 
     /** This is called from REFRESH MATERIALIZED VIEW */
@@ -217,7 +229,7 @@ public class CreateTable extends CommandWithColumns {
         ArrayList<Expression> expressions = asQuery.getExpressions();
         for (int i = 0; i < columnCount; i++) {
             Expression expr = expressions.get(i);
-            addColumn(new Column(expr.getColumnNameForView(session, i), expr.getType()));
+            addColumn(new Column(expr.getColumnNameForView(session, i, false), expr.getType()));
         }
     }
 
@@ -264,10 +276,6 @@ public class CreateTable extends CommandWithColumns {
 
     public void setTableEngineParams(ArrayList<String> tableEngineParams) {
         data.tableEngineParams = tableEngineParams;
-    }
-
-    public void setHidden(boolean isHidden) {
-        data.isHidden = isHidden;
     }
 
     @Override

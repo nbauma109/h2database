@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -7,6 +7,9 @@ package org.h2.mvstore;
 
 import static org.h2.engine.Constants.MEMORY_POINTER;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.AbstractList;
 import java.util.AbstractMap;
 import java.util.AbstractSet;
@@ -123,7 +126,7 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
      * @return the metadata key
      */
     static String getMapRootKey(int mapId) {
-        return DataUtils.META_ROOT + Integer.toHexString(mapId);
+        return DataUtils.LAYOUT_ROOT + Integer.toHexString(mapId);
     }
 
     /**
@@ -146,7 +149,7 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
     @Override
     public V put(K key, V value) {
         DataUtils.checkArgument(value != null, "The value may not be null");
-        return operate(key, value, DecisionMaker.PUT);
+        return operate(key, value, DecisionMaker.putDecision());
     }
 
     /**
@@ -514,7 +517,7 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
     @Override
     @SuppressWarnings("unchecked")
     public V remove(Object key) {
-        return operate((K)key, null, DecisionMaker.REMOVE);
+        return operate((K)key, null, DecisionMaker.removeDecision());
     }
 
     /**
@@ -526,7 +529,7 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
      */
     @Override
     public final V putIfAbsent(K key, V value) {
-        return operate(key, value, DecisionMaker.IF_ABSENT);
+        return operate(key, value, DecisionMaker.ifAbsentDecision());
     }
 
     /**
@@ -585,7 +588,7 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
      */
     @Override
     public final V replace(K key, V value) {
-        return operate(key, value, DecisionMaker.IF_PRESENT);
+        return operate(key, value, DecisionMaker.ifPresentDecision());
     }
 
     /**
@@ -646,7 +649,7 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
             // the first map's instantiation (both maps share the same id)
             assert id == root.map.id;
             // since it is unknown which one will win the race,
-            // let each map instance to have it's own copy
+            // let each map instance to have its own copy
             root = root.copy(this, false);
         }
         setInitialRoot(root, version - 1);
@@ -867,21 +870,9 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
     }
 
     /**
-     * Rollback to the given version.
-     *
-     * @param version the version
-     */
-    final void rollbackTo(long version) {
-        // check if the map was removed and re-created later ?
-        if (version > createVersion) {
-            rollbackRoot(version);
-        }
-    }
-
-    /**
      * Roll the root back to the specified version.
      *
-     * @param version to rollback to
+     * @param version to roll back to
      * @return true if rollback was a success, false if there was not enough in-memory history
      */
     boolean rollbackRoot(long version) {
@@ -936,7 +927,7 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
 
     /**
      * Whether this is volatile map, meaning that changes
-     * are not persisted. By default (even if the store is not persisted),
+     * are not persisted. By default, even if the store is not persisted,
      * maps are not volatile.
      *
      * @return whether this map is volatile
@@ -956,7 +947,6 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
     protected final void beforeWrite() {
         assert !getRoot().isLockedByCurrentThread() : getRoot();
         if (closed) {
-            int id = getId();
             String mapName = store.getMapName(id);
             throw DataUtils.newMVStoreException(
                     DataUtils.ERROR_CLOSED, "Map {0}({1}) is closed. {2}", mapName, id, store.getPanicException());
@@ -979,8 +969,8 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
     }
 
     /**
-     * Get the number of entries, as a integer. {@link Integer#MAX_VALUE} is
-     * returned if there are more than this entries.
+     * Get the number of entries, as integer. {@link Integer#MAX_VALUE} is
+     * returned if there are more entries than it can hold.
      *
      * @return the number of entries, as an integer
      * @see #sizeAsLong()
@@ -1074,7 +1064,7 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
      * Does the root have changes since the specified version?
      *
      * @param version root version
-     * @return true if has changes
+     * @return true if it has changes
      */
     final boolean hasChangesSince(long version) {
         return getRoot().hasChangesSince(version, isPersistent());
@@ -1604,7 +1594,7 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
 
     /**
      * Class DecisionMaker provides callback interface (and should become a such in Java 8)
-     * for MVMap.operate method.
+     * for MVMap.operate() method.
      * It provides control logic to make a decision about how to proceed with update
      * at the point in execution when proper place and possible existing value
      * for insert/update/delete key is found.
@@ -1613,11 +1603,9 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
      *
      * @param <V> value type of the map
      */
-    public abstract static class DecisionMaker<V> {
-        /**
-         * Decision maker for transaction rollback.
-         */
-        public static final DecisionMaker<Object> DEFAULT = new DecisionMaker<Object>() {
+    public abstract static class DecisionMaker<V>
+    {
+        private static final DecisionMaker<Object> DEFAULT = new DecisionMaker<Object>() {
             @Override
             public Decision decide(Object existingValue, Object providedValue) {
                 return providedValue == null ? Decision.REMOVE : Decision.PUT;
@@ -1630,9 +1618,16 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
         };
 
         /**
-         * Decision maker for put().
+         * Decision maker for transaction rollback.
+         * @param <V> value type of the map
+         * @return decision maker
          */
-        public static final DecisionMaker<Object> PUT = new DecisionMaker<Object>() {
+        @SuppressWarnings("unchecked")
+        public static <V> DecisionMaker<V> defaultDecision() {
+            return (DecisionMaker<V>) DEFAULT;
+        }
+
+        private static final DecisionMaker<Object> PUT = new DecisionMaker<Object>() {
             @Override
             public Decision decide(Object existingValue, Object providedValue) {
                 return Decision.PUT;
@@ -1645,9 +1640,16 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
         };
 
         /**
-         * Decision maker for remove().
+         * Decision maker for put().
+         * @param <V> value type of the map
+         * @return decision maker
          */
-        public static final DecisionMaker<Object> REMOVE = new DecisionMaker<Object>() {
+        @SuppressWarnings("unchecked")
+        public static <V> DecisionMaker<V> putDecision() {
+            return (DecisionMaker<V>) PUT;
+        }
+
+        private static final DecisionMaker<Object> REMOVE = new DecisionMaker<Object>() {
             @Override
             public Decision decide(Object existingValue, Object providedValue) {
                 return Decision.REMOVE;
@@ -1660,9 +1662,16 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
         };
 
         /**
-         * Decision maker for putIfAbsent() key/value.
+         * Decision maker for remove().
+         * @param <V> value type of the map
+         * @return decision maker
          */
-        static final DecisionMaker<Object> IF_ABSENT = new DecisionMaker<Object>() {
+        @SuppressWarnings("unchecked")
+        public static <V> DecisionMaker<V> removeDecision() {
+            return (DecisionMaker<V>) REMOVE;
+        }
+
+        private static final DecisionMaker<Object> IF_ABSENT = new DecisionMaker<Object>() {
             @Override
             public Decision decide(Object existingValue, Object providedValue) {
                 return existingValue == null ? Decision.PUT : Decision.ABORT;
@@ -1675,9 +1684,16 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
         };
 
         /**
-         * Decision maker for replace().
+         * Decision maker for putIfAbsent() key/value.
+         * @param <V> value type of the map
+         * @return decision maker
          */
-        static final DecisionMaker<Object> IF_PRESENT= new DecisionMaker<Object>() {
+        @SuppressWarnings("unchecked")
+        public static <V> DecisionMaker<V> ifAbsentDecision() {
+            return (DecisionMaker<V>) IF_ABSENT;
+        }
+
+        private static final DecisionMaker<Object> IF_PRESENT= new DecisionMaker<Object>() {
             @Override
             public Decision decide(Object existingValue, Object providedValue) {
                 return existingValue != null ? Decision.PUT : Decision.ABORT;
@@ -1690,7 +1706,127 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
         };
 
         /**
-         * Makes a decision about how to proceed with the update.
+         * Decision maker for replace().
+         * @param <V> value type of the map
+         * @return decision maker
+         */
+        @SuppressWarnings("unchecked")
+        public static <V> DecisionMaker<V> ifPresentDecision() {
+            return (DecisionMaker<V>) IF_PRESENT;
+        }
+
+        /**
+         * Makes a page-level decision about how to proceed with the operation.
+         * This default implementation delegates decision to entry-level call
+         * {@link #decide(Object, Object, CursorPos)}
+         *
+         * @param tip path from the leaf page, which is targeted by this operation -
+         *            contains specified key or holds it's position
+         * @param key for the operation
+         * @param providedValue value for the operation
+         * @return up to three attributes, which are contained within CursorPos object.
+         *         Possible values are:
+         *         <UL>
+         *          <LI>null, if operation should be re-tried;</LI>
+         *          <LI>original tip, if operation should be aborted without any changes;</LI>
+         *          <LI>path from an updated page to tree root, where index attribute (irrelevant in this context)
+         *              is reused as memory size adjustment for an updated page;</LI>
+         *         </UL>
+         * @param <K> type of the key
+         */
+        public <K> CursorPos<K,V> decide(CursorPos<K,V> tip, K key, V providedValue) {
+            Page<K,V> p = tip.page;
+            assert p.isLeaf();
+            int index = tip.index;
+            V result = index < 0 ? null : p.getValue(index);
+            Decision decision = decide(result, providedValue, tip);
+            CursorPos<K,V> pos = tip.parent;
+            MVMap<K, V> map = p.map;
+
+            switch (decision) {
+                case REMOVE: {
+                    if (index < 0) {
+                        return tip;
+                    }
+                    if (p.getTotalCount() == 1 && pos != null) {
+                        int keyCount;
+                        do {
+                            p = pos.page;
+                            index = pos.index;
+                            pos = pos.parent;
+                            keyCount = p.getKeyCount();
+                            // condition below should always be false, but older
+                            // versions (up to 1.4.197) may create
+                            // single-childed (with no keys) internal nodes,
+                            // which we skip here
+                        } while (keyCount == 0 && pos != null);
+
+                        if (keyCount <= 1) {
+                            if (keyCount == 1) {
+                                assert index <= 1;
+                                p = p.getChildPage(1 - index);
+                            } else {
+                                // if root happens to be such single-childed
+                                // (with no keys) internal node, then just
+                                // replace it with empty leaf
+                                p = Page.createEmptyLeaf(map);
+                            }
+                            return new CursorPos<>(p, 0, pos);
+                        }
+                    }
+                    p = p.copy();
+                    p.remove(index);
+                    return new CursorPos<>(p, 0, pos);
+                }
+                case PUT: {
+                    int unsavedMemory = 0;
+                    V value = selectValue(result, providedValue);
+                    p = p.copy();
+                    if (index < 0) {
+                        p.insertLeaf(-index - 1, key, value);
+                        int keyCount;
+                        MVStore store = map.store;
+                        while ((keyCount = p.getKeyCount()) > store.getKeysPerPage()
+                                || p.getMemory() > store.getMaxPageSize()
+                                && keyCount > (p.isLeaf() ? 1 : 2)) {
+                            long totalCount = p.getTotalCount();
+                            int at = keyCount >> 1;
+                            K k = p.getKey(at);
+                            Page<K,V> split = p.split(at);
+                            unsavedMemory += p.getMemory() + split.getMemory();
+                            // if root was split, create a new root with two children (increase tree height)
+                            if (pos == null) {
+                                K[] keys = p.createKeyStorage(1);
+                                keys[0] = k;
+                                Page.PageReference<K,V>[] children = Page.createRefStorage(2);
+                                children[0] = new Page.PageReference<>(p);
+                                children[1] = new Page.PageReference<>(split);
+                                p = Page.createNode(map, keys, children, totalCount, 0);
+                                return new CursorPos<>(p, unsavedMemory, pos);
+                            }
+                            Page<K,V> c = p;
+                            p = pos.page;
+                            index = pos.index;
+                            pos = pos.parent;
+                            p = p.copy();
+                            p.setChild(index, split);
+                            p.insertNode(index, k, c);
+                        }
+                    } else {
+                        p.setValue(index, value);
+                    }
+                    return new CursorPos<>(p, unsavedMemory, pos);
+                }
+                case ABORT:
+                    return tip;
+                case REPEAT:
+                default:
+                    return null;
+            }
+        }
+
+        /**
+         * Makes entry-level decision about how to proceed with the update.
          *
          * @param existingValue the old value
          * @param providedValue the new value
@@ -1727,11 +1863,17 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
         }
 
         /**
-         * Resets internal state (if any) of a this DecisionMaker to it's initial state.
+         * Resets internal state (if any) of this DecisionMaker to it's initial state.
          * This method is invoked whenever concurrent update failure is encountered,
          * so we can re-start update process.
          */
         public void reset() {}
+
+        /**
+         * DecisionMaker gets notified when proposed updated page was successfully injected into the B-tree
+         * to provide opportunity for internal state maintenance.
+         */
+        public void onPageReplaced() {}
     }
 
     /**
@@ -1742,135 +1884,53 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
      * @param decisionMaker command object to make choices during transaction.
      * @return previous value, if mapping for that key existed, or null otherwise
      */
-    public V operate(K key, V value, DecisionMaker<? super V> decisionMaker) {
+    public V operate(K key, V value, DecisionMaker<V> decisionMaker) {
+        CursorPos<K,V> tip = null;
         IntValueHolder unsavedMemoryHolder = new IntValueHolder();
-        int attempt = 0;
-        while(true) {
+        for (int attempt = 0;; decisionMaker.reset()) {
             RootReference<K,V> rootReference = flushAndGetRoot();
             boolean locked = rootReference.isLockedByCurrentThread();
+            assert attempt > 0 || !locked : attempt + " " + rootReference;
             if (!locked) {
                 if (attempt++ == 0) {
                     beforeWrite();
                 }
-                if (attempt > 3 || rootReference.isLocked()) {
+                if (attempt > 5 || rootReference.isLocked()) {
                     rootReference = lockRoot(rootReference, attempt);
                     locked = true;
                 }
             }
             Page<K,V> rootPage = rootReference.root;
             long version = rootReference.version;
-            CursorPos<K,V> tip;
-            V result;
-            unsavedMemoryHolder.value = 0;
             try {
-                CursorPos<K,V> pos = CursorPos.traverseDown(rootPage, key);
+                tip = CursorPos.traverseDown(rootPage, key, tip);
                 if (!locked && rootReference != getRoot()) {
                     continue;
                 }
-                Page<K,V> p = pos.page;
-                int index = pos.index;
-                tip = pos;
-                pos = pos.parent;
-                result = index < 0 ? null : p.getValue(index);
-                Decision decision = decisionMaker.decide(result, value, tip);
-
-                switch (decision) {
-                    case REPEAT:
-                        decisionMaker.reset();
+                CursorPos<K,V> cp = decisionMaker.decide(tip, key, value);
+                if (cp == null) {
+                    continue;
+                } else if (cp == tip) {
+                    if (!locked && rootReference != getRoot()) {
                         continue;
-                    case ABORT:
-                        if (!locked && rootReference != getRoot()) {
-                            decisionMaker.reset();
+                    }
+                } else {
+                    unsavedMemoryHolder.value = cp.index;
+                    rootPage = replacePage(cp.parent, cp.page, unsavedMemoryHolder);
+                    if (!locked) {
+                        rootReference = rootReference.updateRootPage(rootPage, attempt);
+                        if (rootReference == null) {
                             continue;
                         }
-                        return result;
-                    case REMOVE: {
-                        if (index < 0) {
-                            if (!locked && rootReference != getRoot()) {
-                                decisionMaker.reset();
-                                continue;
-                            }
-                            return null;
-                        }
-
-                        if (p.getTotalCount() == 1 && pos != null) {
-                            int keyCount;
-                            do {
-                                p = pos.page;
-                                index = pos.index;
-                                pos = pos.parent;
-                                keyCount = p.getKeyCount();
-                                // condition below should always be false, but older
-                                // versions (up to 1.4.197) may create
-                                // single-childed (with no keys) internal nodes,
-                                // which we skip here
-                            } while (keyCount == 0 && pos != null);
-
-                            if (keyCount <= 1) {
-                                if (keyCount == 1) {
-                                    assert index <= 1;
-                                    p = p.getChildPage(1 - index);
-                                } else {
-                                    // if root happens to be such single-childed
-                                    // (with no keys) internal node, then just
-                                    // replace it with empty leaf
-                                    p = Page.createEmptyLeaf(this);
-                                }
-                                break;
-                            }
-                        }
-                        p = p.copy();
-                        p.remove(index);
-                        break;
                     }
-                    case PUT: {
-                        value = decisionMaker.selectValue(result, value);
-                        p = p.copy();
-                        if (index < 0) {
-                            p.insertLeaf(-index - 1, key, value);
-                            int keyCount;
-                            while ((keyCount = p.getKeyCount()) > store.getKeysPerPage()
-                                    || p.getMemory() > store.getMaxPageSize()
-                                    && keyCount > (p.isLeaf() ? 1 : 2)) {
-                                long totalCount = p.getTotalCount();
-                                int at = keyCount >> 1;
-                                K k = p.getKey(at);
-                                Page<K,V> split = p.split(at);
-                                unsavedMemoryHolder.value += p.getMemory() + split.getMemory();
-                                if (pos == null) {
-                                    K[] keys = p.createKeyStorage(1);
-                                    keys[0] = k;
-                                    Page.PageReference<K,V>[] children = Page.createRefStorage(2);
-                                    children[0] = new Page.PageReference<>(p);
-                                    children[1] = new Page.PageReference<>(split);
-                                    p = Page.createNode(this, keys, children, totalCount, 0);
-                                    break;
-                                }
-                                Page<K,V> c = p;
-                                p = pos.page;
-                                index = pos.index;
-                                pos = pos.parent;
-                                p = p.copy();
-                                p.setChild(index, split);
-                                p.insertNode(index, k, c);
-                            }
-                        } else {
-                            p.setValue(index, value);
-                        }
-                        break;
+                    if (isPersistent()) {
+                        registerUnsavedMemory(unsavedMemoryHolder.value + tip.processRemovalInfo(version));
                     }
+                    decisionMaker.onPageReplaced();
                 }
-                rootPage = replacePage(pos, p, unsavedMemoryHolder);
-                if (!locked) {
-                    rootReference = rootReference.updateRootPage(rootPage, attempt);
-                    if (rootReference == null) {
-                        decisionMaker.reset();
-                        continue;
-                    }
-                }
-                if (isPersistent()) {
-                    registerUnsavedMemory(unsavedMemoryHolder.value + tip.processRemovalInfo(version));
-                }
+                Page<K,V> p = tip.page;
+                int index = tip.index;
+                V result = index < 0 ? null : p.getValue(index);
                 return result;
             } finally {
                 if(locked) {
@@ -1890,6 +1950,35 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
         }
     }
 
+    private static final int CPU_COUNT = Runtime.getRuntime().availableProcessors();
+
+    private static final MethodHandle ON_SPIN_WAIT = findOnSpinWait();
+
+    /**
+     * Hints that the caller is busy-waiting. Calls Thread.onSpinWait() on Java
+     * 9 and later, and Thread.yield() on Java 8, which has no such hint.
+     */
+    private static void spinWait() {
+        if (ON_SPIN_WAIT == null) {
+            Thread.yield();
+            return;
+        }
+        try {
+            ON_SPIN_WAIT.invokeExact();
+        } catch (Throwable e) {
+            throw DataUtils.newMVStoreException(DataUtils.ERROR_INTERNAL, "Spin wait failed", e);
+        }
+    }
+
+    private static MethodHandle findOnSpinWait() {
+        try {
+            return MethodHandles.publicLookup().findStatic(Thread.class, "onSpinWait",
+                    MethodType.methodType(void.class));
+        } catch (NoSuchMethodException | IllegalAccessException e) {
+            return null;
+        }
+    }
+
     /**
      * Try to lock the root.
      *
@@ -1904,6 +1993,27 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
         }
         assert !rootReference.isLockedByCurrentThread() : rootReference;
         RootReference<K,V> oldRootReference = rootReference.previous;
+
+        if (attempt < CPU_COUNT) {
+            spinWait();
+        } else {
+            int estimatedContention = estimateContention(rootReference, oldRootReference);
+            if (attempt < CPU_COUNT + (CPU_COUNT + estimatedContention) / 2) {
+                Thread.yield();
+            } else {
+                synchronized (lock) {
+                    notificationRequested = true;
+                    try {
+                        lock.wait(1);
+                    } catch (InterruptedException ignore) {/**/}
+                }
+            }
+        }
+        return null;
+    }
+
+    private static <K, V> int estimateContention(RootReference<K, V> rootReference,
+            RootReference<K, V> oldRootReference) {
         int contention = 1;
         if (oldRootReference != null) {
             long updateAttemptCounter = rootReference.updateAttemptCounter -
@@ -1914,27 +2024,7 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
             assert updateAttemptCounter >= updateCounter : updateAttemptCounter + " >= " + updateCounter;
             contention += (int)((updateAttemptCounter+1) / (updateCounter+1));
         }
-
-        if(attempt > 4) {
-            if (attempt <= 12) {
-                Thread.yield();
-            } else if (attempt <= 70 - 2 * contention) {
-                try {
-                    Thread.sleep(contention);
-                } catch (InterruptedException ex) {
-                    throw new RuntimeException(ex);
-                }
-            } else {
-                synchronized (lock) {
-                    notificationRequested = true;
-                    try {
-                        lock.wait(5);
-                    } catch (InterruptedException ignore) {
-                    }
-                }
-            }
-        }
-        return null;
+        return contention;
     }
 
     /**
@@ -1950,10 +2040,9 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
      * Unlock the root page.
      *
      * @param newRootPage the new root
-     * @return the new root reference (never null)
      */
-    protected RootReference<K,V> unlockRoot(Page<K,V> newRootPage) {
-        return unlockRoot(newRootPage, -1);
+    protected void unlockRoot(Page<K,V> newRootPage) {
+        unlockRoot(newRootPage, -1);
     }
 
     private void unlockRoot(int appendCounter) {

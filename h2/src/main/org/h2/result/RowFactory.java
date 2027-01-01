@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -74,8 +74,6 @@ public abstract class RowFactory {
 
     public abstract int getColumnCount();
 
-    public abstract boolean getStoreKeys();
-
 
     /**
      * Default implementation of row factory.
@@ -84,7 +82,7 @@ public abstract class RowFactory {
         private final RowDataType dataType;
         private final int         columnCount;
         private final int[]       indexes;
-        private TypeInfo[]        columnTypes;
+        private final TypeInfo[]        columnTypes;
         private final int[]       map;
 
         public static final DefaultRowFactory INSTANCE = new DefaultRowFactory();
@@ -197,11 +195,6 @@ public abstract class RowFactory {
         @Override
         public int getColumnCount() {
             return columnCount;
-        }
-
-        @Override
-        public boolean getStoreKeys() {
-            return dataType.isStoreKeys();
         }
     }
 }

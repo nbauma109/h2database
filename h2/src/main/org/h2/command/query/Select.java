@@ -1,10 +1,11 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
 package org.h2.command.query;
 
+import java.util.Collections;
 import static org.h2.expression.Expression.WITHOUT_PARENTHESES;
 import static org.h2.util.HasSQL.ADD_PLAN_INFORMATION;
 import static org.h2.util.HasSQL.DEFAULT_SQL_FLAGS;
@@ -15,7 +16,9 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map.Entry;
+
 import org.h2.api.ErrorCode;
 import org.h2.api.Trigger;
 import org.h2.engine.Constants;
@@ -37,6 +40,8 @@ import org.h2.expression.condition.ConditionLocalAndGlobal;
 import org.h2.expression.function.CoalesceFunction;
 import org.h2.index.Cursor;
 import org.h2.index.Index;
+import org.h2.index.IndexSort;
+import org.h2.index.IndexType;
 import org.h2.index.QueryExpressionIndex;
 import org.h2.message.DbException;
 import org.h2.mode.DefaultNullOrdering;
@@ -49,12 +54,11 @@ import org.h2.result.SearchRow;
 import org.h2.result.SortOrder;
 import org.h2.table.Column;
 import org.h2.table.ColumnResolver;
+import org.h2.table.DerivedTable;
 import org.h2.table.IndexColumn;
 import org.h2.table.Table;
 import org.h2.table.TableFilter;
 import org.h2.table.TableType;
-import org.h2.table.TableView;
-import org.h2.util.ParserUtil;
 import org.h2.util.StringUtils;
 import org.h2.util.Utils;
 import org.h2.value.DataType;
@@ -63,18 +67,20 @@ import org.h2.value.ValueRow;
 
 /**
  * This class represents a simple SELECT statement.
- *
+ * <p>
  * For each select statement,
  * visibleColumnCount &lt;= distinctColumnCount &lt;= expressionCount.
  * The expression list count could include ORDER BY and GROUP BY expressions
  * that are not in the select list.
- *
+ * <p>
  * The call sequence is init(), mapColumns() if it's a subquery, prepare().
  *
  * @author Thomas Mueller
  * @author Joel Turkel (Group sorted query)
  */
 public class Select extends Query {
+
+    private enum QuickOffset { NO, YES, PARTIAL }
 
     /**
      * The main (top) table filter.
@@ -87,7 +93,7 @@ public class Select extends Query {
     /**
      * Parent select for selects in table filters.
      */
-    private Select parentSelect;
+    private final Select parentSelect;
 
     /**
      * WHERE condition.
@@ -136,7 +142,7 @@ public class Select extends Query {
 
     /**
      * Whether this SELECT is an explicit table (TABLE tableName). It is used in
-     * {@link #getPlanSQL(int)} to generate SQL similar to original query.
+     * {@link #getPlanSQL(StringBuilder, int)} to generate SQL similar to original query.
      */
     private boolean isExplicitTable;
 
@@ -150,7 +156,7 @@ public class Select extends Query {
     private ForUpdate forUpdate;
     private double cost;
     private boolean isQuickAggregateQuery, isDistinctQuery;
-    private boolean sortUsingIndex;
+    private int indexSortedColumns;
 
     private boolean isGroupWindowStage2;
 
@@ -173,21 +179,22 @@ public class Select extends Query {
      * @param isTop if the table can be the first table in the query plan
      */
     public void addTableFilter(TableFilter filter, boolean isTop) {
-        // Oracle doesn't check on duplicate aliases
-        // String alias = filter.getAlias();
-        // if (filterNames.contains(alias)) {
-        //     throw Message.getSQLException(
-        //         ErrorCode.DUPLICATE_TABLE_ALIAS, alias);
-        // }
-        // filterNames.add(alias);
+        Database db = session.getDatabase();
+        String alias = filter.getTableAlias();
+        for (TableFilter f : filters) {
+            // Tables without aliases are not checked, they may have the same name in different schemas
+            if ((hasExposedAlias(filter) || hasExposedAlias(f)) && db.equalsIdentifiers(alias, f.getTableAlias())) {
+                throw DbException.get(ErrorCode.DUPLICATE_TABLE_ALIAS_1, alias);
+            }
+        }
         filters.add(filter);
         if (isTop) {
             topFilters.add(filter);
         }
     }
 
-    public ArrayList<TableFilter> getTopFilters() {
-        return topFilters;
+    private static boolean hasExposedAlias(TableFilter filter) {
+        return filter.hasAlias() || filter.getSynonym() != null;
     }
 
     public void setExpressions(ArrayList<Expression> expressions) {
@@ -231,6 +238,14 @@ public class Select extends Query {
 
     public ArrayList<Expression> getGroupBy() {
         return group;
+    }
+
+    @Override
+    public void setSession(SessionLocal currentSession) {
+        super.setSession(currentSession);
+        if (groupData != null) {
+            groupData.setSession(currentSession);
+        }
     }
 
     /**
@@ -362,19 +377,10 @@ public class Select extends Query {
         if (groupIndex == null || groupByExpression == null) {
             return null;
         }
-        ArrayList<Index> indexes = topTableFilter.getTable().getIndexes();
-        if (indexes != null) {
-            for (Index index : indexes) {
-                if (index.getIndexType().isScan()) {
-                    continue;
-                }
-                if (index.getIndexType().isHash()) {
-                    // does not allow scanning entries
-                    continue;
-                }
-                if (isGroupSortedIndex(topTableFilter, index)) {
-                    return index;
-                }
+        for (Index index : topTableFilter.getTable().getIndexes()) {
+            IndexType indexType = index.getIndexType();
+            if (!indexType.isScan() && !indexType.isHash() && isGroupSortedIndex(topTableFilter, index)) {
+                return index;
             }
         }
         return null;
@@ -420,10 +426,8 @@ public class Select extends Query {
 
     boolean isConditionMetForUpdate() {
         if (isConditionMet()) {
-            int count = filters.size();
             boolean notChanged = true;
-            for (int i = 0; i < count; i++) {
-                TableFilter tableFilter = filters.get(i);
+            for (TableFilter tableFilter : filters) {
                 if (!tableFilter.isJoinOuter() && !tableFilter.isJoinOuterIndirect()) {
                     Row row = tableFilter.get();
                     Table table = tableFilter.getTable();
@@ -453,7 +457,7 @@ public class Select extends Query {
         initGroupData(columnCount);
         try {
             gatherGroup(columnCount, DataAnalysisOperation.STAGE_WINDOW);
-            processGroupResult(columnCount, result, offset, quickOffset, false);
+            processGroupResult(columnCount, result, offset, quickOffset, false, true);
         } finally {
             groupData.reset();
         }
@@ -473,7 +477,8 @@ public class Select extends Query {
                     }
                 }
                 groupData.done();
-                processGroupResult(columnCount, result, offset, quickOffset, /* Having was performed earlier */ false);
+                processGroupResult(columnCount, result, offset, quickOffset, /* Having was performed earlier */ false,
+                        false);
             } finally {
                 isGroupWindowStage2 = false;
             }
@@ -486,7 +491,7 @@ public class Select extends Query {
         initGroupData(columnCount);
         try {
             gatherGroup(columnCount, DataAnalysisOperation.STAGE_GROUP);
-            processGroupResult(columnCount, result, offset, quickOffset, true);
+            processGroupResult(columnCount, result, offset, quickOffset, true, false);
         } finally {
             groupData.reset();
         }
@@ -542,8 +547,13 @@ public class Select extends Query {
     }
 
     private void processGroupResult(int columnCount, LocalResult result, long offset, boolean quickOffset,
-            boolean withHaving) {
+            boolean withHaving, boolean sourceRows) {
+        long rowNumber = 0;
         for (ValueRow currentGroupsKey; (currentGroupsKey = groupData.next()) != null;) {
+            if (sourceRows) {
+                // rows are evaluated after the scan; restore the row number for NEXT VALUE FOR and ROWNUM()
+                setCurrentRowNumber(++rowNumber);
+            }
             Value[] row = constructGroupResultRow(currentGroupsKey.getList(), columnCount);
             if (withHaving && isHavingNullOrFalse(row)) {
                 continue;
@@ -583,14 +593,11 @@ public class Select extends Query {
     }
 
     /**
-     * Get the index that matches the ORDER BY list, if one exists. This is to
-     * avoid running a separate ORDER BY if an index can be used. This is
-     * specially important for large result sets, if only the first few rows are
-     * important (LIMIT is used)
+     * Returns possible index-sorting operations (better first) if they exist.
      *
-     * @return the index if one is found
+     * @return possible index-sorting operations, or {@code null} if unavailable
      */
-    private Index getSortIndex() {
+    private List<IndexSort> getIndexSorts() {
         if (sort == null) {
             return null;
         }
@@ -598,7 +605,9 @@ public class Select extends Query {
         int[] queryColumnIndexes = sort.getQueryColumnIndexes();
         int queryIndexesLength = queryColumnIndexes.length;
         int[] sortIndex = new int[queryIndexesLength];
-        for (int i = 0, j = 0; i < queryIndexesLength; i++) {
+        int sortedColumns = 0;
+        boolean needMore = false;
+        for (int i = 0; i < queryIndexesLength; i++) {
             int idx = queryColumnIndexes[i];
             if (idx < 0 || idx >= expressions.size()) {
                 throw DbException.getInvalidValueException("ORDER BY", idx + 1);
@@ -609,62 +618,97 @@ public class Select extends Query {
                 continue;
             }
             if (!(expr instanceof ExpressionColumn)) {
-                return null;
+                needMore = true;
+                break;
             }
             ExpressionColumn exprCol = (ExpressionColumn) expr;
             if (exprCol.getTableFilter() != topTableFilter) {
-                return null;
+                needMore = true;
+                break;
             }
             sortColumns.add(exprCol.getColumn());
-            sortIndex[j++] = i;
+            sortIndex[sortedColumns++] = i;
         }
-        Column[] sortCols = sortColumns.toArray(new Column[0]);
-        if (sortCols.length == 0) {
+        if (sortedColumns == 0) {
+            if (needMore) {
+                // Can't sort using index
+                return null;
+            }
             // sort just on constants - can use scan index
-            return topTableFilter.getTable().getScanIndex(session);
+            return Collections.singletonList(new IndexSort(topTableFilter.getTable().getScanIndex(session), false));
         }
-        ArrayList<Index> list = topTableFilter.getTable().getIndexes();
-        if (list != null) {
-            int[] sortTypes = sort.getSortTypesWithNullOrdering();
-            DefaultNullOrdering defaultNullOrdering = getDatabase().getDefaultNullOrdering();
-            loop: for (Index index : list) {
-                if (index.getCreateSQL() == null) {
-                    // can't use the scan index
-                    continue;
+        Column[] sortCols;
+        int[] sortTypes = sort.getSortTypesWithNullOrdering();
+        if (sortedColumns == 1) {
+            Column column = sortColumns.get(0);
+            if (column.getColumnId() == -1) {
+                // special case: order by _ROWID_
+                Index index = topTableFilter.getTable().getScanIndex(session);
+                if (index.isRowIdIndex()) {
+                    return Collections.singletonList(new IndexSort(index,
+                            needMore ? sortedColumns : IndexSort.FULLY_SORTED,
+                            (sortTypes[sortIndex[0]] & SortOrder.DESCENDING) != 0));
                 }
-                if (index.getIndexType().isHash()) {
-                    continue;
-                }
-                IndexColumn[] indexCols = index.getIndexColumns();
-                if (indexCols.length < sortCols.length) {
-                    continue;
-                }
-                for (int j = 0; j < sortCols.length; j++) {
-                    // the index and the sort order must start
-                    // with the exact same columns
-                    IndexColumn idxCol = indexCols[j];
-                    Column sortCol = sortCols[j];
-                    if (idxCol.column != sortCol) {
-                        continue loop;
-                    }
-                    int sortType = sortTypes[sortIndex[j]];
-                    if (sortCol.isNullable()
-                            ? defaultNullOrdering.addExplicitNullOrdering(idxCol.sortType) != sortType
-                            : (idxCol.sortType & SortOrder.DESCENDING) != (sortType & SortOrder.DESCENDING)) {
-                        continue loop;
-                    }
-                }
-                return index;
             }
+            sortCols = new Column[] { column };
+        } else {
+            sortCols = sortColumns.toArray(new Column[0]);
         }
-        if (sortCols.length == 1 && sortCols[0].getColumnId() == -1) {
-            // special case: order by _ROWID_
-            Index index = topTableFilter.getTable().getScanIndex(session);
-            if (index.isRowIdIndex()) {
-                return index;
+        DefaultNullOrdering defaultNullOrdering = getDatabase().getDefaultNullOrdering();
+        ArrayList<IndexSort> indexSorts = Utils.newSmallArrayList();
+        loop: for (Index index : topTableFilter.getTable().getIndexes()) {
+            if (index.getCreateSQL() == null || index.getIndexType().isHash()) {
+                // can't use scan or hash indexes
+                continue;
             }
+            IndexColumn[] indexCols = index.getIndexColumns();
+            int count = Math.min(indexCols.length, sortedColumns);
+            boolean reverse = false;
+            for (int j = 0; j < count; j++) {
+                // the index and the sort order must start
+                // with the exact same columns
+                IndexColumn idxCol = indexCols[j];
+                Column sortCol = sortCols[j];
+                boolean mismatch = idxCol.column != sortCol;
+                if (!mismatch) {
+                    if (sortCol.isNullable()) {
+                        int o1 = defaultNullOrdering.addExplicitNullOrdering(idxCol.sortType);
+                        int o2 = sortTypes[sortIndex[j]];
+                        if (j == 0) {
+                            if (o1 != o2) {
+                                if (o1 == SortOrder.inverse(o2)) {
+                                    reverse = true;
+                                } else {
+                                    mismatch = true;
+                                }
+                            }
+                        } else {
+                            if (o1 != (reverse ? SortOrder.inverse(o2) : o2)) {
+                                mismatch = true;
+                            }
+                        }
+                    } else {
+                        boolean different = (idxCol.sortType & SortOrder.DESCENDING) //
+                                != (sortTypes[sortIndex[j]] & SortOrder.DESCENDING);
+                        if (j == 0) {
+                            reverse = different;
+                        } else {
+                            mismatch = different != reverse;
+                        }
+                    }
+                }
+                if (mismatch) {
+                    if (j > 0) {
+                        indexSorts.add(new IndexSort(index, j, reverse));
+                    }
+                    continue loop;
+                }
+            }
+            indexSorts.add(new IndexSort(index, needMore || count < sortedColumns ? count : IndexSort.FULLY_SORTED,
+                    reverse));
         }
-        return null;
+        indexSorts.sort(null);
+        return indexSorts;
     }
 
     private void queryDistinct(ResultTarget result, long offset, long limitRows, boolean withTies,
@@ -681,12 +725,13 @@ public class Select extends Query {
         Index index = topTableFilter.getIndex();
         SearchRow first = null;
         int columnIndex = index.getColumns()[0].getColumnId();
+        boolean reverse = topTableFilter.isIndexReverse();
         if (!quickOffset) {
             offset = 0;
         }
-        while (true) {
+        for (;;) {
             setCurrentRowNumber(++rowNumber);
-            Cursor cursor = index.findNext(session, first, null);
+            Cursor cursor = index.findNext(session, first, null, reverse);
             if (!cursor.next()) {
                 break;
             }
@@ -701,15 +746,16 @@ public class Select extends Query {
                 continue;
             }
             result.addRow(value);
-            if ((sort == null || sortUsingIndex) && limitRows > 0 && rowNumber >= limitRows && !withTies) {
+            if ((sort == null || indexSortedColumns == IndexSort.FULLY_SORTED) && limitRows > 0
+                    && rowNumber >= limitRows && !withTies) {
                 break;
             }
         }
     }
 
     private LazyResult queryFlat(int columnCount, ResultTarget result, long offset, long limitRows, boolean withTies,
-            boolean quickOffset) {
-        if (limitRows > 0 && offset > 0 && !quickOffset) {
+            QuickOffset quickOffset) {
+        if (limitRows > 0 && offset > 0 && quickOffset != QuickOffset.YES) {
             limitRows += offset;
             if (limitRows < 0) {
                 // Overflow
@@ -717,30 +763,47 @@ public class Select extends Query {
             }
         }
         LazyResultQueryFlat lazyResult = new LazyResultQueryFlat(expressionArray, columnCount, forUpdate != null);
-        skipOffset(lazyResult, offset, quickOffset);
+        skipOffset(lazyResult, offset, quickOffset == QuickOffset.YES);
         if (result == null) {
             return lazyResult;
         }
-        if (limitRows < 0 || sort != null && !sortUsingIndex || withTies && !quickOffset) {
-            limitRows = Long.MAX_VALUE;
-        }
-        Value[] row = null;
-        while (result.getRowCount() < limitRows && lazyResult.next()) {
-            row = lazyResult.currentRow();
-            result.addRow(row);
-        }
-        if (limitRows != Long.MAX_VALUE && withTies && sort != null && row != null) {
-            Value[] expected = row;
+        if (limitRows == Long.MAX_VALUE || limitRows < 0 || sort != null && indexSortedColumns == 0
+                || withTies && quickOffset == QuickOffset.NO) {
             while (lazyResult.next()) {
-                row = lazyResult.currentRow();
-                if (sort.compare(expected, row) != 0) {
-                    break;
-                }
-                result.addRow(row);
+                result.addRow(lazyResult.currentRow());
             }
-            result.limitsWereApplied();
+        } else {
+            readWithLimit(result, limitRows, withTies, lazyResult);
         }
         return null;
+    }
+
+    private void readWithLimit(ResultTarget result, long limitRows, boolean withTies, LazyResultQueryFlat lazyResult) {
+        Value[] last = null;
+        while (result.getRowCount() < limitRows && lazyResult.next()) {
+            last = lazyResult.currentRow();
+            result.addRow(last);
+        }
+        if (sort != null && last != null) {
+            if (indexSortedColumns < IndexSort.FULLY_SORTED) {
+                while (lazyResult.next()) {
+                    Value[] row = lazyResult.currentRow();
+                    if (sort.compare(last, row, indexSortedColumns) != 0) {
+                        break;
+                    }
+                    result.addRow(row);
+                }
+            } else if (withTies) {
+                while (lazyResult.next()) {
+                    Value[] row = lazyResult.currentRow();
+                    if (sort.compare(last, row) != 0) {
+                        break;
+                    }
+                    result.addRow(row);
+                }
+                result.limitsWereApplied();
+            }
+        }
     }
 
     private static void skipOffset(LazyResultSelect lazyResult, long offset, boolean quickOffset) {
@@ -779,22 +842,22 @@ public class Select extends Query {
             result = createLocalResult(result);
         }
         // Do not add rows before OFFSET to result if possible
-        boolean quickOffset = !fetchPercent;
-        if (sort != null && (!sortUsingIndex || isAnyDistinct())) {
+        QuickOffset quickOffset = fetchPercent ? QuickOffset.NO : QuickOffset.YES;
+        if (sort != null && (indexSortedColumns != IndexSort.FULLY_SORTED || isAnyDistinct())) {
             result = createLocalResult(result);
             result.setSortOrder(sort);
-            if (!sortUsingIndex) {
-                quickOffset = false;
+            if (indexSortedColumns != IndexSort.FULLY_SORTED) {
+                quickOffset = indexSortedColumns > 0 ? QuickOffset.PARTIAL : QuickOffset.NO;
             }
         }
         if (distinct) {
             result = createLocalResult(result);
             if (!isDistinctQuery) {
-                quickOffset = false;
+                quickOffset = QuickOffset.NO;
                 result.setDistinct();
             }
         } else if (distinctExpressions != null) {
-            quickOffset = false;
+            quickOffset = QuickOffset.NO;
             result = createLocalResult(result);
             result.setDistinct(distinctIndexes);
         }
@@ -814,25 +877,25 @@ public class Select extends Query {
             // Cannot apply limit now if percent is specified
             long limit = fetchPercent ? -1 : fetch;
             if (isQuickAggregateQuery) {
-                queryQuick(columnCount, to, quickOffset && offset > 0);
+                queryQuick(columnCount, to, quickOffset == QuickOffset.YES && offset > 0);
             } else if (isWindowQuery) {
                 if (isGroupQuery) {
-                    queryGroupWindow(columnCount, result, offset, quickOffset);
+                    queryGroupWindow(columnCount, result, offset, quickOffset == QuickOffset.YES);
                 } else {
-                    queryWindow(columnCount, result, offset, quickOffset);
+                    queryWindow(columnCount, result, offset, quickOffset == QuickOffset.YES);
                 }
             } else if (isGroupQuery) {
                 if (isGroupSortedQuery) {
-                    lazyResult = queryGroupSorted(columnCount, to, offset, quickOffset);
+                    lazyResult = queryGroupSorted(columnCount, to, offset, quickOffset == QuickOffset.YES);
                 } else {
-                    queryGroup(columnCount, result, offset, quickOffset);
+                    queryGroup(columnCount, result, offset, quickOffset == QuickOffset.YES);
                 }
             } else if (isDistinctQuery) {
-                queryDistinct(to, offset, limit, withTies, quickOffset);
+                queryDistinct(to, offset, limit, withTies, quickOffset == QuickOffset.YES);
             } else {
                 lazyResult = queryFlat(columnCount, to, offset, limit, withTies, quickOffset);
             }
-            if (quickOffset) {
+            if (quickOffset == QuickOffset.YES) {
                 offset = 0;
             }
         }
@@ -841,8 +904,8 @@ public class Select extends Query {
             if (fetch > 0) {
                 lazyResult.setLimit(fetch);
             }
-            if (randomAccessResult) {
-                return convertToDistinct(lazyResult);
+            if (inPredicateSortTypes != null) {
+                return convertToInPredicateValueList(lazyResult);
             } else {
                 return lazyResult;
             }
@@ -856,7 +919,8 @@ public class Select extends Query {
     private void disableLazyForJoinSubqueries(final TableFilter top) {
         if (session.isLazyQueryExecution()) {
             top.visit(f -> {
-                if (f != top && f.getTable().getTableType() == TableType.VIEW) {
+                Table t = f.getTable();
+                if (f != top && (t.getTableType() == TableType.VIEW || t instanceof DerivedTable)) {
                     QueryExpressionIndex idx = (QueryExpressionIndex) f.getIndex();
                     if (idx != null && idx.getQuery() != null) {
                         idx.getQuery().setNeverLazy(true);
@@ -891,7 +955,12 @@ public class Select extends Query {
                     exceptTableColumns = w.mapExceptColumns();
                 }
                 for (TableFilter filter : filters) {
-                    i = expandColumnList(filter, i, false, exceptTableColumns);
+                    // A derived column name of a member of a parenthesized
+                    // joined table with a correlation name cannot be
+                    // schema-qualified, because such references are not
+                    // re-parsed with a schema qualifier.
+                    i = expandColumnList(filter, i, false, exceptTableColumns,
+                            filter.hasDerivedColumnList() ? null : filter.getSchemaName());
                 }
             } else {
                 Database db = getDatabase();
@@ -900,10 +969,14 @@ public class Select extends Query {
                 for (TableFilter f : filters) {
                     if (db.equalsIdentifiers(tableAlias, f.getTableAlias())) {
                         if (schemaName == null || db.equalsIdentifiers(schemaName, f.getSchemaName())) {
-                            if (hasExceptColumns) {
-                                w.mapColumns(f, 1, Expression.MAP_INITIAL);
-                                exceptTableColumns = w.mapExceptColumns();
-                            }
+                            filter = f;
+                            break;
+                        }
+                    }
+                }
+                if (filter == null) {
+                    for (TableFilter f : filters) {
+                        if (f.isSynonymTarget(db, schemaName, tableAlias)) {
                             filter = f;
                             break;
                         }
@@ -912,14 +985,42 @@ public class Select extends Query {
                 if (filter == null) {
                     throw DbException.get(ErrorCode.TABLE_OR_VIEW_NOT_FOUND_1, tableAlias);
                 }
-                i = expandColumnList(filter, i, true, exceptTableColumns);
+                TableFilter[] joinedTableFilters = filter.getJoinedTableFilters();
+                if (joinedTableFilters == null) {
+                    if (hasExceptColumns) {
+                        w.mapColumns(filter, 1, Expression.MAP_INITIAL);
+                        exceptTableColumns = w.mapExceptColumns();
+                    }
+                    i = expandColumnList(filter, i, true, exceptTableColumns);
+                } else {
+                    // A qualified wildcard of a parenthesized joined table
+                    // with a correlation name is expanded across all filters
+                    // of the joined table.
+                    if (hasExceptColumns) {
+                        for (TableFilter f : joinedTableFilters) {
+                            w.mapColumns(f, 1, Expression.MAP_INITIAL);
+                        }
+                        exceptTableColumns = w.mapExceptColumns();
+                    }
+                    for (TableFilter f : joinedTableFilters) {
+                        // A derived column name of a member cannot be
+                        // schema-qualified, because such references are not
+                        // re-parsed with a schema qualifier.
+                        i = expandColumnList(f, i, false, exceptTableColumns,
+                                f.hasDerivedColumnList() ? null : f.getSchemaName());
+                    }
+                }
             }
         }
     }
 
     private int expandColumnList(TableFilter filter, int index, boolean forAlias,
             HashMap<Column, ExpressionColumn> except) {
-        String schema = filter.getSchemaName();
+        return expandColumnList(filter, index, forAlias, except, filter.getSchemaName());
+    }
+
+    private int expandColumnList(TableFilter filter, int index, boolean forAlias,
+            HashMap<Column, ExpressionColumn> except, String schema) {
         String alias = filter.getTableAlias();
         if (forAlias) {
             for (Column c : filter.getTable().getColumns()) {
@@ -928,14 +1029,14 @@ public class Select extends Query {
         } else {
             LinkedHashMap<Column, Column> commonJoinColumns = filter.getCommonJoinColumns();
             if (commonJoinColumns != null) {
-                TableFilter replacementFilter = filter.getCommonJoinColumnsFilter();
-                String replacementSchema = replacementFilter.getSchemaName();
-                String replacementAlias = replacementFilter.getTableAlias();
                 for (Entry<Column, Column> entry : commonJoinColumns.entrySet()) {
                     Column left = entry.getKey(), right = entry.getValue();
                     if (!filter.isCommonJoinColumnToExclude(right)
                             && (except == null || except.remove(left) == null && except.remove(right) == null)) {
                         Database database = getDatabase();
+                        TableFilter replacementFilter = filter.getCommonJoinColumnsFilter(left);
+                        String replacementSchema = replacementFilter.getSchemaName();
+                        String replacementAlias = replacementFilter.getTableAlias();
                         Expression e;
                         if (left == right
                                 || DataType.hasTotalOrdering(left.getType().getValueType())
@@ -1058,7 +1159,7 @@ public class Select extends Query {
                         break;
                     }
                 }
-                if (found < 0) {
+                if (found < 0 && !isColumnOfFilters(expr)) {
                     // special case: GROUP BY a column alias
                     for (int j = 0; j < expSize; j++) {
                         Expression e = expressions.get(j);
@@ -1097,11 +1198,34 @@ public class Select extends Query {
         }
         // map columns in select list and condition
         for (TableFilter f : filters) {
-            mapColumns(f, 0);
+            mapColumns(f, 0, false);
         }
         mapCondition(havingIndex);
         mapCondition(qualifyIndex);
         checkInit = true;
+    }
+
+    /**
+     * Checks whether the specified GROUP BY expression is an unqualified name
+     * of a column of a table in the FROM clause. Such name refers to the
+     * column, even if a select list expression has the same alias.
+     *
+     * @param expr the GROUP BY expression
+     * @return whether the expression is a name of a column
+     */
+    private boolean isColumnOfFilters(Expression expr) {
+        if (expr instanceof ExpressionColumn) {
+            ExpressionColumn ec = (ExpressionColumn) expr;
+            if (ec.getOriginalTableAliasName() == null) {
+                String name = ec.getOriginalColumnName();
+                for (TableFilter f : filters) {
+                    if (f.findColumn(name) != null) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private void mapCondition(int index) {
@@ -1166,9 +1290,7 @@ public class Select extends Query {
         if (expressionNames == ExpressionNames.ORIGINAL_SQL || expressionNames == ExpressionNames.POSTGRESQL_STYLE) {
             optimizeExpressionsAndPreserveAliases();
         } else {
-            for (int i = 0; i < expressions.size(); i++) {
-                expressions.set(i, expressions.get(i).optimize(session));
-            }
+            expressions.replaceAll(expression -> expression.optimize(session));
         }
         if (sort != null) {
             cleanupOrder();
@@ -1200,62 +1322,59 @@ public class Select extends Query {
             }
         }
         cost = preparePlan(session.isParsingCreateView());
-        if (distinct && getDatabase().getSettings().optimizeDistinct &&
-                !isGroupQuery && filters.size() == 1 &&
-                expressions.size() == 1 && condition == null) {
+        if (distinct && getDatabase().getSettings().optimizeDistinct && !isGroupQuery && filters.size() == 1
+                && expressions.size() == 1 && condition == null) {
             Expression expr = expressions.get(0);
             expr = expr.getNonAliasExpression();
             if (expr instanceof ExpressionColumn) {
                 Column column = ((ExpressionColumn) expr).getColumn();
                 int selectivity = column.getSelectivity();
-                Index columnIndex = topTableFilter.getTable().
-                        getIndexForColumn(column, false, true);
-                if (columnIndex != null &&
-                        selectivity != Constants.SELECTIVITY_DEFAULT &&
-                        selectivity < 20) {
+                Index columnIndex = topTableFilter.getTable().getIndexForColumn(column, false, true);
+                if (columnIndex != null && selectivity != Constants.SELECTIVITY_DEFAULT && selectivity < 20) {
                     Index current = topTableFilter.getIndex();
                     // if another index is faster
                     if (current == null || current.getIndexType().isScan() || columnIndex == current) {
-                        topTableFilter.setIndex(columnIndex);
+                        topTableFilter.setIndex(columnIndex, false);
                         isDistinctQuery = true;
                     }
                 }
             }
         }
         if (sort != null && !isQuickAggregateQuery && !isGroupQuery) {
-            Index index = getSortIndex();
+            List<IndexSort> sortIndexes = getIndexSorts();
             Index current = topTableFilter.getIndex();
-            if (index != null && current != null) {
-                if (current.getIndexType().isScan() || current == index) {
-                    topTableFilter.setIndex(index);
-                    if (!topTableFilter.hasInComparisons()) {
-                        // in(select ...) and in(1,2,3) may return the key in
-                        // another order
-                        sortUsingIndex = true;
-                    }
-                } else if (index.getIndexColumns() != null
-                        && index.getIndexColumns().length >= current
-                                .getIndexColumns().length) {
-                    IndexColumn[] sortColumns = index.getIndexColumns();
-                    IndexColumn[] currentColumns = current.getIndexColumns();
-                    boolean swapIndex = false;
-                    for (int i = 0; i < currentColumns.length; i++) {
-                        if (sortColumns[i].column != currentColumns[i].column) {
-                            swapIndex = false;
+            if (sortIndexes != null && current != null) {
+                loop: for (IndexSort sortIndex : sortIndexes) {
+                    Index index = sortIndex.getIndex();
+                    boolean reverse = sortIndex.isReverse();
+                    if (current.getIndexType().isScan() || current == index) {
+                        topTableFilter.setIndex(index, reverse);
+                        indexSortedColumns = sortIndex.getSortedColumns();
+                        break;
+                    } else if (index.getIndexColumns() != null
+                            && index.getIndexColumns().length >= current
+                                    .getIndexColumns().length) {
+                        IndexColumn[] sortColumns = index.getIndexColumns();
+                        IndexColumn[] currentColumns = current.getIndexColumns();
+                        boolean swapIndex = false;
+                        for (int i = 0; i < currentColumns.length; i++) {
+                            if (sortColumns[i].column != currentColumns[i].column) {
+                                continue loop;
+                            }
+                            if (sortColumns[i].sortType != currentColumns[i].sortType) {
+                                swapIndex = true;
+                            }
+                        }
+                        if (swapIndex) {
+                            topTableFilter.setIndex(index, reverse);
+                            indexSortedColumns = sortIndex.getSortedColumns();
                             break;
                         }
-                        if (sortColumns[i].sortType != currentColumns[i].sortType) {
-                            swapIndex = true;
-                        }
-                    }
-                    if (swapIndex) {
-                        topTableFilter.setIndex(index);
-                        sortUsingIndex = true;
                     }
                 }
             }
-            if (sortUsingIndex && forUpdate != null && !topTableFilter.getIndex().isRowIdIndex()) {
-                sortUsingIndex = false;
+            if (indexSortedColumns > 0 && forUpdate != null && !topTableFilter.getIndex().isRowIdIndex()) {
+                indexSortedColumns = 0;
             }
         }
         if (!isQuickAggregateQuery && isGroupQuery) {
@@ -1263,7 +1382,7 @@ public class Select extends Query {
             if (index != null) {
                 Index current = topTableFilter.getIndex();
                 if (current != null && (current.getIndexType().isScan() || current == index)) {
-                    topTableFilter.setIndex(index);
+                    topTableFilter.setIndex(index, false);
                     isGroupSortedQuery = true;
                 }
             }
@@ -1322,7 +1441,7 @@ public class Select extends Query {
         }
 
         Optimizer optimizer = new Optimizer(topArray, condition, session);
-        optimizer.optimize(parse);
+        optimizer.optimize(parse, /*isSelectCommand*/true);
         topTableFilter = optimizer.getTopFilter();
         double planCost = optimizer.getCost();
 
@@ -1371,31 +1490,12 @@ public class Select extends Query {
     }
 
     @Override
-    public String getPlanSQL(int sqlFlags) {
+    public StringBuilder getPlanSQL(StringBuilder builder, int sqlFlags) {
+        writeWithList(builder, sqlFlags);
         // can not use the field sqlStatement because the parameter
         // indexes may be incorrect: ? may be in fact ?2 for a subquery
         // but indexes may be set manually as well
         Expression[] exprList = expressions.toArray(new Expression[0]);
-        StringBuilder builder = new StringBuilder();
-        for (TableFilter f : topFilters) {
-            Table t = f.getTable();
-            TableView tableView = t instanceof TableView ? (TableView) t : null;
-            if (tableView != null && tableView.isRecursive() && tableView.isTableExpression()) {
-
-                if (!tableView.isTemporary()) {
-                    // skip the generation of plan SQL for this already recursive persistent CTEs,
-                    // since using a with statement will re-create the common table expression
-                    // views.
-                } else {
-                    builder.append("WITH RECURSIVE ");
-                    t.getSchema().getSQL(builder, sqlFlags).append('.');
-                    ParserUtil.quoteIdentifier(builder, t.getName(), sqlFlags).append('(');
-                    Column.writeColumns(builder, t.getColumns(), sqlFlags);
-                    builder.append(") AS ");
-                    t.getSQL(builder, sqlFlags).append('\n');
-                }
-            }
-        }
         if (isExplicitTable) {
             builder.append("TABLE ");
             filters.get(0).getPlanSQL(builder, false, sqlFlags);
@@ -1417,14 +1517,14 @@ public class Select extends Query {
             TableFilter filter = topTableFilter;
             if (filter == null) {
                 int count = topFilters.size();
-                if (count != 1 || !topFilters.get(0).isNoFromClauseFilter()) {
+                if (count != 1 || topFilters.get(0).hasFromClause()) {
                     builder.append("\nFROM ");
                     boolean isJoin = false;
                     for (int i = 0; i < count; i++) {
                         isJoin = getPlanFromFilter(builder, sqlFlags, topFilters.get(i), isJoin);
                     }
                 }
-            } else if (!filter.isNoFromClauseFilter()) {
+            } else if (filter.hasFromClause()) {
                 getPlanFromFilter(builder.append("\nFROM "), sqlFlags, filter, false);
             }
             if (condition != null) {
@@ -1468,8 +1568,11 @@ public class Select extends Query {
             if (isDistinctQuery) {
                 builder.append("\n/* distinct */");
             }
-            if (sortUsingIndex) {
+            if (indexSortedColumns == IndexSort.FULLY_SORTED) {
                 builder.append("\n/* index sorted */");
+            } else if (indexSortedColumns > 0) {
+                builder.append("\n/* index sorted: ").append(indexSortedColumns).append(" of ") //
+                        .append(sort.getOrderList().size()).append(" columns */");
             }
             if (isGroupQuery) {
                 if (isGroupSortedQuery) {
@@ -1478,7 +1581,7 @@ public class Select extends Query {
             }
             // builder.append("\n/* cost: " + cost + " */");
         }
-        return builder.toString();
+        return builder;
     }
 
     private static boolean getPlanFromFilter(StringBuilder builder, int sqlFlags, TableFilter f, boolean isJoin) {
@@ -1553,12 +1656,15 @@ public class Select extends Query {
     }
 
     @Override
-    public void mapColumns(ColumnResolver resolver, int level) {
+    public void mapColumns(ColumnResolver resolver, int level, boolean outer) {
         for (Expression e : expressions) {
             e.mapColumns(resolver, level, Expression.MAP_INITIAL);
         }
         if (condition != null) {
             condition.mapColumns(resolver, level, Expression.MAP_INITIAL);
+        }
+        for (TableFilter tableFilter : topFilters) {
+            tableFilter.mapColumns(resolver, level, outer);
         }
     }
 
@@ -1626,6 +1732,12 @@ public class Select extends Query {
         }
         comp = comp.optimize(session);
         if (isWindowQuery) {
+            if (qualifyIndex >= 0) {
+                // the original QUALIFY condition was moved into expressions
+                // during prepare(), restore it before combining with the
+                // pushed condition
+                qualify = expressions.get(qualifyIndex);
+            }
             qualify = addGlobalCondition(qualify, comp);
         } else if (isGroupQuery) {
             for (int i = 0; groupIndex != null && i < groupIndex.length; i++) {
@@ -1762,7 +1874,7 @@ public class Select extends Query {
     @Override
     public boolean isConstantQuery() {
         if (!super.isConstantQuery() || distinctExpressions != null || condition != null || isGroupQuery
-                || isWindowQuery || !isNoFromClause()) {
+                || isWindowQuery || hasFromClause()) {
             return false;
         }
         for (int i = 0; i < visibleColumnCount; i++) {
@@ -1776,7 +1888,7 @@ public class Select extends Query {
     @Override
     public Expression getIfSingleRow() {
         if (offsetExpr != null || fetchExpr != null || condition != null || isGroupQuery || isWindowQuery
-                || !isNoFromClause()) {
+                || hasFromClause()) {
             return null;
         }
         if (visibleColumnCount == 1) {
@@ -1789,13 +1901,13 @@ public class Select extends Query {
         return new ExpressionList(array, false);
     }
 
-    private boolean isNoFromClause() {
+    private boolean hasFromClause() {
         if (topTableFilter != null) {
-            return topTableFilter.isNoFromClauseFilter();
+            return topTableFilter.hasFromClause();
         } else if (topFilters.size() == 1) {
-            return topFilters.get(0).isNoFromClauseFilter();
+            return topFilters.get(0).hasFromClause();
         }
-        return false;
+        return true;
     }
 
     /**
@@ -1831,7 +1943,7 @@ public class Select extends Query {
      */
     private final class LazyResultQueryFlat extends LazyResultSelect {
 
-        private boolean forUpdate;
+        private final boolean forUpdate;
 
         LazyResultQueryFlat(Expression[] expressions, int columnCount, boolean forUpdate) {
             super(expressions, columnCount);

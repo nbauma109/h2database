@@ -4,7 +4,7 @@
 
   <groupId>com.h2database</groupId>
   <artifactId>h2</artifactId>
-  <version>2.2.224</version>
+  <version>2.6.269-SNAPSHOT</version>
   <packaging>jar</packaging>
   <name>H2 Database Engine</name>
   <url>https://h2database.com</url>
@@ -39,16 +39,16 @@
   <properties>
     <maven.compiler.source>1.8</maven.compiler.source>
     <maven.compiler.target>1.8</maven.compiler.target>
-    <asm.version>9.4</asm.version>
-    <jts.version>1.17.0</jts.version>
-    <junit.version>5.6.2</junit.version>
+    <asm.version>9.5</asm.version>
+    <jts.version>1.19.0</jts.version>
+    <junit.version>5.10.0</junit.version>
     <lucene.version>8.5.2</lucene.version>
     <osgi.version>5.0.0</osgi.version>
     <osgi.jdbc.version>1.1.0</osgi.jdbc.version>
-    <pgjdbc.version>42.4.0</pgjdbc.version>
+    <pgjdbc.version>42.7.2</pgjdbc.version>
     <javax.servlet.version>4.0.1</javax.servlet.version>
     <jakarta.servlet.version>5.0.0</jakarta.servlet.version>
-    <slf4j.version>1.7.30</slf4j.version>
+    <slf4j.version>2.0.7</slf4j.version>
     <nashorn.version>15.4</nashorn.version>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
   </properties>
@@ -147,6 +147,16 @@
   <!-- The test code creates proxy files using javac or tools.jar. Through maven we need to tell it
        where to possibly find tools.jar and annoyingly its called classes.jar on OSX -->
   <profiles>
+    <profile>
+      <!-- source and target alone would compile against the newer class library -->
+      <id>java-8-api</id>
+      <activation>
+        <jdk>[9,)</jdk>
+      </activation>
+      <properties>
+        <maven.compiler.release>8</maven.compiler.release>
+      </properties>
+    </profile>
     <profile>
       <id>jigsaw-jdk</id>
       <activation>

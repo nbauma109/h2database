@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -8,6 +8,9 @@ package org.h2.tools;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.util.concurrent.ExecutorService;
 import java.util.zip.DeflaterOutputStream;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -34,12 +37,150 @@ import org.h2.util.Utils;
  */
 public class CompressTool {
 
+    static final String KANZI_OUTPUT_CLASS_NAME = "io.github.flanglet.kanzi.io.CompressedOutputStream";
+    static final String KANZI_INPUT_CLASS_NAME = "io.github.flanglet.kanzi.io.CompressedInputStream";
+    static final String BZIP2_OUTPUT_CLASS_NAME //
+            = "org.apache.commons.compress.compressors.bzip2.BZip2CompressorOutputStream";
+    static final String BZIP2_INPUT_CLASS_NAME //
+            = "org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream";
+
     private static final int MAX_BUFFER_SIZE = 3 * Constants.IO_BUFFER_SIZE_COMPRESS;
 
     private byte[] buffer;
 
     private CompressTool() {
         // don't allow construction
+    }
+
+    /**
+     * Creates a BZip2 compressing output stream using reflection.
+     * @param baseOutputStream to compress
+     * @return compressed stream
+     */
+    public static OutputStream createBZip2OutputStream(OutputStream baseOutputStream) {
+        try {
+            // Try Apache Commons Compress first
+            Class<?> clazz = Class.forName(BZIP2_OUTPUT_CLASS_NAME);
+            Constructor<?> constructor = clazz.getConstructor(OutputStream.class);
+            return (OutputStream) constructor.newInstance(baseOutputStream);
+        } catch (ClassNotFoundException | NoSuchMethodException | InstantiationException | IllegalAccessException
+                | InvocationTargetException e) {
+            throw new RuntimeException("BZip2 compression requires Apache Commons Compress library. "
+                    + "Add commons-compress to your classpath.", e);
+        }
+    }
+
+    /**
+     * Creates a BZip2 decompressing input stream using reflection.
+     * @param inputStream to decompress
+     * @return decompressed stream
+     */
+    public static InputStream createBZip2InputStream(InputStream inputStream) {
+        try {
+            // Try Apache Commons Compress first
+            Class<?> clazz = Class.forName(BZIP2_INPUT_CLASS_NAME);
+            Constructor<?> constructor = clazz.getConstructor(InputStream.class);
+            return (InputStream) constructor.newInstance(inputStream);
+        } catch (ClassNotFoundException | NoSuchMethodException | InstantiationException | IllegalAccessException
+                | InvocationTargetException e) {
+            throw new RuntimeException("BZip2 compression requires Apache Commons Compress library. "
+                    + "Add commons-compress to your classpath.", e);
+        }
+    }
+
+    /**
+     * Creates a Kanzi compressing output stream using reflection.
+     * @param baseOutputStream to compress
+     * @param executor for multithreaded execution
+     * @return compressed stream
+     */
+    public static OutputStream createKanziOutputStream(OutputStream baseOutputStream, ExecutorService executor) {
+        try {
+            // Load Kanzi classes using reflection
+            Class<?> clazz = Class.forName(KANZI_OUTPUT_CLASS_NAME);
+
+            // Create configuration map with proper Kanzi parameters
+            java.util.Map<String, Object> configMap = new java.util.HashMap<>();
+
+            // Best compression settings (brute tested on a 1.7 GB database,
+            // 4.7GB SQL file)
+            // 88658331 kanzi -x64 -b 256m -t RLT+PACK+LZP -e TPAQX
+            // 88654035 kanzi -x64 -b 256m -t RLT+PACK+LZP+RLT -e TPAQX
+            // 85411430 kanzi -x64 -b 256m -t TEXT+RLT+LZP+PACK -e TPAQX
+            // 85397152 kanzi -x64 -b 256m -t TEXT+RLT+LZP+PACK+RLT -e TPAQX
+
+            configMap.put("transform", "TEXT+RLT+LZP+PACK+RLT");// Good for SQL
+                                                                // dump
+            configMap.put("entropy", "TPAQX"); // Text and structured data
+            configMap.put("blockSize", 32 * 1024 * 1024); // 32MB blocks
+            configMap.put("checksum", 64); // Enable checksums
+
+            if (executor != null) {
+                configMap.put("pool", executor); // Multi-threaded
+                if (Runtime.getRuntime().freeMemory() < 8L * 1024 * 1024 * 1024) {
+                    configMap.put("jobs", 4);
+                } else {
+                    // availableProcessors() == 1 would yield 0 jobs, which
+                    // Kanzi rejects
+                    configMap.put("jobs", Math.max(1, Runtime.getRuntime().availableProcessors() / 2));
+                }
+            } else {
+                // Kanzi rejects jobs > 1 without a thread pool
+                configMap.put("jobs", 1);
+            }
+
+            Constructor<?> constructor = clazz.getConstructor(OutputStream.class, java.util.Map.class);
+            return (OutputStream) constructor.newInstance(baseOutputStream, configMap);
+
+        } catch (ClassNotFoundException e) {
+            throw new RuntimeException(
+                    "Kanzi compression requires Kanzi library. "
+                            + "Add kanzi.jar to your classpath. Download from: https://github.com/flanglet/kanzi-java",
+                    e);
+        } catch (Exception e) {
+            Throwable cause = e instanceof InvocationTargetException && e.getCause() != null ? e.getCause() : e;
+            throw new RuntimeException("Failed to initialize Kanzi compression: " + cause.getMessage(), cause);
+        }
+    }
+
+    /**
+     * Creates a Kanzi decompressing input stream using reflection.
+     * @param inputStream to decompress
+     * @param executor for multithreaded execution
+     * @return decompressed stream
+     */
+    public static InputStream createKanziInputStream(InputStream inputStream, ExecutorService executor) {
+        try {
+            // Load Kanzi classes using reflection
+            Class<?> clazz = Class.forName(KANZI_INPUT_CLASS_NAME);
+
+            // Create configuration map with proper Kanzi parameters
+            java.util.Map<String, Object> configMap = new java.util.HashMap<>();
+
+            // Basic compression settings
+            if (executor != null) {
+                configMap.put("pool", executor); // Multi-threaded
+                configMap.put("jobs", Runtime.getRuntime().availableProcessors());
+            } else {
+                // Kanzi rejects jobs > 1 without a thread pool
+                configMap.put("jobs", 1);
+            }
+
+            Constructor<?> constructor = clazz.getConstructor(InputStream.class, java.util.Map.class);
+            // workaround Zero byte EOF issue
+            // it has been fixed only recently so we should still guard for a
+            // while
+            return new ZeroBytesEOFInputStream((InputStream) constructor.newInstance(inputStream, configMap));
+
+        } catch (ClassNotFoundException e) {
+            throw new RuntimeException(
+                    "Kanzi compression requires Kanzi library. "
+                            + "Add kanzi.jar to your classpath. Download from: https://github.com/flanglet/kanzi-java",
+                    e);
+        } catch (Exception e) {
+            Throwable cause = e instanceof InvocationTargetException && e.getCause() != null ? e.getCause() : e;
+            throw new RuntimeException("Failed to initialize Kanzi compression: " + cause.getMessage(), cause);
+        }
     }
 
     private byte[] getBuffer(int min) {
@@ -67,8 +208,10 @@ public class CompressTool {
      * Compressed the data using the specified algorithm. If no algorithm is
      * supplied, LZF is used
      *
-     * @param in the byte array with the original data
-     * @param algorithm the algorithm (LZF, DEFLATE)
+     * @param in
+     *            the byte array with the original data
+     * @param algorithm
+     *            the algorithm (LZF, DEFLATE)
      * @return the compressed data
      */
     public byte[] compress(byte[] in, String algorithm) {
@@ -82,8 +225,7 @@ public class CompressTool {
         return Utils.copyBytes(buff, newLen);
     }
 
-    private static int compress(byte[] in, int len, Compressor compress,
-            byte[] out) {
+    private static int compress(byte[] in, int len, Compressor compress, byte[] out) {
         out[0] = (byte) compress.getAlgorithm();
         int start = 1 + writeVariableInt(out, 1, len);
         int newLen = compress.compress(in, 0, len, out, start);
@@ -96,9 +238,10 @@ public class CompressTool {
     }
 
     /**
-     * Expands the compressed  data.
+     * Expands the compressed data.
      *
-     * @param in the byte array with the compressed data
+     * @param in
+     *            the byte array with the compressed data
      * @return the uncompressed data
      */
     public byte[] expand(byte[] in) {
@@ -120,9 +263,13 @@ public class CompressTool {
 
     /**
      * INTERNAL
-     * @param in compressed data
-     * @param out uncompressed result
-     * @param outPos the offset at the output array
+     *
+     * @param in
+     *            compressed data
+     * @param out
+     *            uncompressed result
+     * @param outPos
+     *            the offset at the output array
      */
     public static void expand(byte[] in, byte[] out, int outPos) {
         int algorithm = in[0];
@@ -139,8 +286,10 @@ public class CompressTool {
     /**
      * Read a variable size integer using Rice coding.
      *
-     * @param buff the buffer
-     * @param pos the position
+     * @param buff
+     *            the buffer
+     * @param pos
+     *            the position
      * @return the integer
      */
     public static int readVariableInt(byte[] buff, int pos) {
@@ -152,26 +301,24 @@ public class CompressTool {
             return ((x & 0x3f) << 8) + (buff[pos] & 0xff);
         }
         if (x < 0xe0) {
-            return ((x & 0x1f) << 16) +
-                    ((buff[pos++] & 0xff) << 8) +
-                    (buff[pos] & 0xff);
+            return ((x & 0x1f) << 16) + ((buff[pos++] & 0xff) << 8) + (buff[pos] & 0xff);
         }
         if (x < 0xf0) {
-            return ((x & 0xf) << 24) +
-                    ((buff[pos++] & 0xff) << 16) +
-                    ((buff[pos++] & 0xff) << 8) +
-                    (buff[pos] & 0xff);
+            return ((x & 0xf) << 24) + ((buff[pos++] & 0xff) << 16) + ((buff[pos++] & 0xff) << 8) + (buff[pos] & 0xff);
         }
         return Bits.readInt(buff, pos);
     }
 
     /**
-     * Write a variable size integer using Rice coding.
-     * Negative values need 5 bytes.
+     * Write a variable size integer using Rice coding. Negative values need 5
+     * bytes.
      *
-     * @param buff the buffer
-     * @param pos the position
-     * @param x the value
+     * @param buff
+     *            the buffer
+     * @param pos
+     *            the position
+     * @param x
+     *            the value
      * @return the number of bytes written (0-5)
      */
     public static int writeVariableInt(byte[] buff, int pos, int x) {
@@ -202,10 +349,11 @@ public class CompressTool {
     }
 
     /**
-     * Get a variable size integer length using Rice coding.
-     * Negative values need 5 bytes.
+     * Get a variable size integer length using Rice coding. Negative values
+     * need 5 bytes.
      *
-     * @param x the value
+     * @param x
+     *            the value
      * @return the number of bytes needed (0-5)
      */
     public static int getVariableIntLength(int x) {
@@ -242,7 +390,9 @@ public class CompressTool {
 
     /**
      * INTERNAL
-     * @param algorithm to translate into index
+     *
+     * @param algorithm
+     *            to translate into index
      * @return index of the specified algorithm
      */
     private static int getCompressAlgorithm(String algorithm) {
@@ -254,9 +404,7 @@ public class CompressTool {
         } else if ("DEFLATE".equals(algorithm)) {
             return Compressor.DEFLATE;
         } else {
-            throw DbException.get(
-                    ErrorCode.UNSUPPORTED_COMPRESSION_ALGORITHM_1,
-                    algorithm);
+            throw DbException.get(ErrorCode.UNSUPPORTED_COMPRESSION_ALGORITHM_1, algorithm);
         }
     }
 
@@ -269,56 +417,117 @@ public class CompressTool {
         case Compressor.DEFLATE:
             return new CompressDeflate();
         default:
-            throw DbException.get(
-                    ErrorCode.UNSUPPORTED_COMPRESSION_ALGORITHM_1,
-                    Integer.toString(algorithm));
+            throw DbException.get(ErrorCode.UNSUPPORTED_COMPRESSION_ALGORITHM_1, Integer.toString(algorithm));
         }
     }
 
     /**
      * INTERNAL
-     * @param out stream
-     * @param compressionAlgorithm to be used
-     * @param entryName in a zip file
+     *
+     * @param out
+     *            stream
+     * @param compressionAlgorithm
+     *            to be used
+     * @param entryName
+     *            in a zip file
      * @return compressed stream
      */
-    public static OutputStream wrapOutputStream(OutputStream out,
-            String compressionAlgorithm, String entryName) {
-        try {
-            if ("GZIP".equals(compressionAlgorithm)) {
-                out = new GZIPOutputStream(out);
-            } else if ("ZIP".equals(compressionAlgorithm)) {
-                ZipOutputStream z = new ZipOutputStream(out);
-                z.putNextEntry(new ZipEntry(entryName));
-                out = z;
-            } else if ("DEFLATE".equals(compressionAlgorithm)) {
-                out = new DeflaterOutputStream(out);
-            } else if ("LZF".equals(compressionAlgorithm)) {
-                out = new LZFOutputStream(out);
-            } else if (compressionAlgorithm != null) {
-                throw DbException.get(
-                        ErrorCode.UNSUPPORTED_COMPRESSION_ALGORITHM_1,
-                        compressionAlgorithm);
-            }
-            return out;
-        } catch (IOException e) {
-            throw DbException.convertIOException(e, null);
-        }
+    public static OutputStream wrapOutputStream(OutputStream out, String compressionAlgorithm, String entryName) {
+        return wrapOutputStream(out, compressionAlgorithm, entryName, null);
     }
 
     /**
      * INTERNAL
-     * @param in stream
-     * @param compressionAlgorithm to be used
-     * @param entryName in a zip file
+     *
+     * @param out
+     *            stream
+     * @param compressionAlgorithm
+     *            to be used
+     * @param entryName
+     *            in a zip file
+     * @param executor
+     *            for supervising the parallel execution (KANZI only)
+     * @return compressed stream
+     */
+    public static OutputStream wrapOutputStream(OutputStream out, String compressionAlgorithm, String entryName,
+            ExecutorService executor) {
+        CompressionType compressionType;
+        try {
+            compressionType = CompressionType.from(compressionAlgorithm);
+        } catch (IllegalArgumentException e) {
+            // the algorithm name really is unknown
+            throw DbException.get(ErrorCode.UNSUPPORTED_COMPRESSION_ALGORITHM_1, e, compressionAlgorithm);
+        }
+        try {
+            switch (compressionType) {
+            case GZIP:
+                return new GZIPOutputStream(out);
+            case ZIP:
+                ZipOutputStream z = new ZipOutputStream(out);
+                z.putNextEntry(new ZipEntry(entryName));
+                return z;
+            case BZIP2:
+                return createBZip2OutputStream(out);
+            case KANZI:
+                return createKanziOutputStream(out, executor);
+            case DEFLATE:
+                return new DeflaterOutputStream(out);
+            case LZF:
+                return new LZFOutputStream(out);
+            default:
+                return out;
+            }
+        } catch (IOException e) {
+            throw DbException.convertIOException(e, entryName);
+        }
+        // RuntimeExceptions from createBZip2OutputStream() /
+        // createKanziOutputStream() (missing library, bad configuration)
+        // intentionally propagate with their real message and cause instead
+        // of being masked as UNSUPPORTED_COMPRESSION_ALGORITHM_1
+    }
+
+    /**
+     * INTERNAL
+     *
+     * @param in
+     *            stream
+     * @param compressionAlgorithm
+     *            to be used
+     * @param entryName
+     *            in a zip file
      * @return in stream or null if there is no such entry
      */
-    public static InputStream wrapInputStream(InputStream in,
-            String compressionAlgorithm, String entryName) {
+    public static InputStream wrapInputStream(InputStream in, String compressionAlgorithm, String entryName) {
+        return wrapInputStream(in, compressionAlgorithm, entryName, null);
+    }
+
+    /**
+     * INTERNAL
+     *
+     * @param in
+     *            stream
+     * @param compressionAlgorithm
+     *            to be used
+     * @param entryName
+     *            in a zip file
+     * @param executor
+     *            for supervising the parallel execution (KANZI only)
+     * @return in stream or null if there is no such entry
+     */
+    public static InputStream wrapInputStream(InputStream in, String compressionAlgorithm, String entryName,
+            ExecutorService executor) {
+        CompressionType compressionType;
         try {
-            if ("GZIP".equals(compressionAlgorithm)) {
-                in = new GZIPInputStream(in);
-            } else if ("ZIP".equals(compressionAlgorithm)) {
+            compressionType = CompressionType.from(compressionAlgorithm);
+        } catch (IllegalArgumentException e) {
+            // the algorithm name really is unknown
+            throw DbException.get(ErrorCode.UNSUPPORTED_COMPRESSION_ALGORITHM_1, e, compressionAlgorithm);
+        }
+        try {
+            switch (compressionType) {
+            case GZIP:
+                return new GZIPInputStream(in);
+            case ZIP:
                 ZipInputStream z = new ZipInputStream(in);
                 while (true) {
                     ZipEntry entry = z.getNextEntry();
@@ -329,21 +538,25 @@ public class CompressTool {
                         break;
                     }
                 }
-                in = z;
-            } else if ("DEFLATE".equals(compressionAlgorithm)) {
-                in = new InflaterInputStream(in);
-            } else if ("LZF".equals(compressionAlgorithm)) {
-                in = new LZFInputStream(in);
-            } else if (compressionAlgorithm != null) {
-                throw DbException.get(
-                        ErrorCode.UNSUPPORTED_COMPRESSION_ALGORITHM_1,
-                        compressionAlgorithm);
+                return z;
+            case BZIP2:
+                return createBZip2InputStream(in);
+            case KANZI:
+                return createKanziInputStream(in, executor);
+            case DEFLATE:
+                return new InflaterInputStream(in);
+            case LZF:
+                return new LZFInputStream(in);
+            default:
+                return in;
             }
-            return in;
         } catch (IOException e) {
-            throw DbException.convertIOException(e, null);
+            throw DbException.convertIOException(e, entryName);
         }
+        // RuntimeExceptions from createBZip2InputStream() /
+        // createKanziInputStream() (missing library, bad configuration)
+        // intentionally propagate with their real message and cause instead
+        // of being masked as UNSUPPORTED_COMPRESSION_ALGORITHM_1
     }
 
 }
-

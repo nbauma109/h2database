@@ -1,4 +1,4 @@
-# Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+# Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
 # and the EPL 1.0 (https://h2database.com/html/license.html).
 # Initial Developer: H2 Group
 
@@ -109,6 +109,8 @@ INSERT INTO [schemaName.]tableName [ ( columnName [,...] ) ]
     | DEFAULT VALUES
 ","
 Inserts a new row / new rows into a table.
+
+If column names aren't specified a list of all visible columns in the table is assumed.
 
 When using DIRECT, then the results from the query are directly applied in the target table without any intermediate step.
 ","
@@ -350,14 +352,13 @@ VALUES (1, 'Hello'), (2, 'World');
 "
 
 "Commands (DML)","WITH","
-WITH [ RECURSIVE ] { name [( columnName [,...] )] AS ( query ) [,...] }
-{ query | @h2@ { insert | update | delete | mergeInto | mergeUsing | createTable } }
+WITH [ RECURSIVE ] { queryName [( columnName [,...] )] AS ( query ) } [,...]
+query
 ","
 Can be used to create a recursive or non-recursive query (common table expression).
 For recursive queries the first select has to be a UNION.
 One or more common table entries can be referred to by name.
-Column name declarations are now optional - the column names will be inferred from the named select queries.
-The final action in a WITH statement can be a select, insert, update, merge, delete or create table.
+Column name declarations are optional - the column names will be inferred from the named select queries.
 ","
 WITH RECURSIVE cte(n) AS (
         SELECT 1
@@ -1289,7 +1290,7 @@ DROP MATERIALIZED VIEW TEST_VIEW
 "
 
 "Commands (DDL)","REFRESH MATERIALIZED VIEW","
-@h2@ REFRESH MATERIALIZED VIEW [ IF EXISTS ] [schemaName.]viewName
+@h2@ REFRESH MATERIALIZED VIEW [schemaName.]viewName
 ","
 Recreates an existing materialized view.
 Schema owner rights are required to execute this command.
@@ -1637,7 +1638,7 @@ SET DB_CLOSE_DELAY -1
 "
 
 "Commands (Other)","SET DEFAULT_LOCK_TIMEOUT","
-@h2@ SET DEFAULT LOCK_TIMEOUT int
+@h2@ SET DEFAULT_LOCK_TIMEOUT int
 ","
 Sets the default lock timeout (in milliseconds) in this database that is used
 for the new sessions. The default value for this setting is 1000 (one second).
@@ -1665,8 +1666,11 @@ With HIGH default ordering NULL values are considered as larger than other value
 With FIRST default ordering NULL values are sorted before other values,
 no matter if ascending or descending order is used.
 
-WITH LAST default ordering NULL values are sorted after other values,
+With LAST default ordering NULL values are sorted after other values,
 no matter if ascending or descending order is used.
+
+Please note that FIRST and LAST make impossible to use an index on ""(A ASC)"" for ""ORDER BY A DESC""
+if column is nullable.
 
 This setting is not persistent, but indexes are persisted with explicit NULLS FIRST or NULLS LAST ordering
 and aren't affected by changes in this setting.
@@ -2128,8 +2132,8 @@ SET TRACE_MAX_FILE_SIZE 10
 @h2@ SET TRUNCATE_LARGE_LENGTH { TRUE | FALSE }
 ","
 If ""TRUE"" is specified, the ""CHARACTER"", ""CHARACTER VARYING"", ""VARCHAR_IGNORECASE"", ""BINARY"",
-"BINARY_VARYING", "JAVA_OBJECT"" and ""JSON"" data types with too large length will be treated as these data types with
-maximum allowed length instead.
+""BINARY_VARYING"", ""JAVA_OBJECT"" and ""JSON"" data types with too large length will be treated
+as these data types with maximum allowed length instead.
 By default, or if ""FALSE"" is specified, such definitions throw an exception.
 This setting can be used for compatibility with definitions from older versions of H2.
 
@@ -3369,6 +3373,8 @@ combined into a space separated key-value pairs, as follows:
 ""'lineComment=# lineSeparator=\n null= rowSeparator=')"".
 The following options are supported:
 
+""binaryColumns"" (a comma separated list of 1-based column numbers that contain binary values; these columns are read as hexadecimal and returned as byte arrays),
+
 ""caseSensitiveColumnNames"" (true or false; disabled by default),
 
 ""charset"" (for example 'UTF-8'),
@@ -3550,6 +3556,8 @@ WHEN MATCHED [ AND expression ] THEN
 UPDATE SET setClauseList | DELETE
 ","
 WHEN MATCHED clause for MERGE USING command.
+
+Updates or deletes rows in a target table.
 ","
 WHEN MATCHED THEN UPDATE SET NAME = S.NAME
 WHEN MATCHED THEN DELETE
@@ -3562,6 +3570,10 @@ WHEN NOT MATCHED [ AND expression ] THEN INSERT
 VALUES ({DEFAULT|expression} [,...])
 ","
 WHEN NOT MATCHED clause for MERGE USING command.
+
+Inserts rows into a target table.
+
+If column names aren't specified a list of all visible columns in the target table is assumed.
 ","
 WHEN NOT MATCHED THEN INSERT (ID, NAME) VALUES (S.ID, S.NAME)
 "
@@ -3617,13 +3629,22 @@ OVERRIDING USER VALUE
 "
 
 "Other Grammar","Query","
-select | explicitTable | tableValue
+select | explicitTable | tableValue | with
 ","
-A query, such as SELECT, explicit table, or table value.
+A query, such as SELECT, explicit table, or table value,
+optionally with a WITH clause (common table expression).
 ","
 SELECT ID FROM TEST;
 TABLE TEST;
 VALUES (1, 2), (3, 4);
+"
+
+"Other Grammar","Query name","
+name
+","
+Name of a common table expression (WITH clause).
+","
+CTE1
 "
 
 "Other Grammar","Quoted Name","
@@ -3660,11 +3681,11 @@ FOREIGN KEY(ID) REFERENCES TEST(ID)
 
 "Other Grammar","References Specification","
 REFERENCES [ refTableName ] [ ( refColumnName [,...] ) ]
-[ ON DELETE referentialAction ] [ ON UPDATE referentialAction ]
+[ referentialTriggeredAction ]
 ","
 Defines a referential specification of a referential constraint.
 If the table name is not specified, then the same table is referenced.
-RESTRICT is the default action.
+NO ACTION is the default action, but currently it works like stricter RESTRICT.
 If the referenced columns are not specified, then the primary key columns are used.
 Referential constraint requires an existing unique or primary key constraint on referenced columns,
 this constraint must include all referenced columns in any order and must not include any other columns.
@@ -3673,12 +3694,21 @@ Some tables may not be referenced, such as metadata tables.
 REFERENCES TEST(ID)
 "
 
+"Other Grammar","Referential Triggered Action","
+ON UPDATE referentialAction [ ON DELETE referentialAction ]
+    | ON DELETE referentialAction [ ON UPDATE referentialAction ]
+","
+Referential actions triggered during unique key updates and row deletions in the referenced table.
+","
+ON UPDATE CASCADE ON DELETE CASCADE
+"
+
 "Other Grammar","Referential Action","
 CASCADE | RESTRICT | NO ACTION | SET { DEFAULT | NULL }
 ","
 The action CASCADE will cause conflicting rows in the referencing (child) table to be deleted or updated.
-RESTRICT is the default action.
-As this database does not support deferred checking, RESTRICT and NO ACTION will both throw an exception if the constraint is violated.
+NO ACTION is the default action, but because this database does not support deferred checking,
+RESTRICT and NO ACTION will both throw an exception immediately if the constraint is violated.
 The action SET DEFAULT will set the column in the referencing (child) table to the default value, while SET NULL will set it to NULL.
 ","
 CASCADE
@@ -3735,6 +3765,8 @@ When the next value is requested the sequence is incremented and the current val
 and the last identity in the current session are updated with the generated value.
 The next value of the sequence is generated only once for each processed row.
 If this expression is used multiple times with the same sequence it returns the same value within a processed row.
+The next value may not be requested in a grouped query, except in compatibility modes where it returns
+different values for each invocation.
 Used values are never re-used, even when the transaction is rolled back.
 
 Current value may only be requested after generation of the sequence value in the current session.
@@ -4534,6 +4566,18 @@ The maximum allowed length of complete data type definition with all values is 1
 ENUM('clubs', 'diamonds', 'hearts', 'spades')
 "
 
+"Commands (DDL)","ALTER TYPE","
+ALTER TYPE @h2@ [schemaName.]enumName ADD VALUE string
+","
+Adds new value to enum.
+
+Duplicate and empty values are not permitted.
+The maximum number of values is 65536.
+The maximum allowed length of complete data type definition with all values is 1,000,000,000 characters.
+","
+ALTER TYPE card_suit ADD VALUE 'clubs'
+"
+
 "Data Types","GEOMETRY Type","
 @h2@ GEOMETRY
     [({ GEOMETRY |
@@ -4585,8 +4629,12 @@ The allowed length is from 1 to 1,000,000,000 bytes.
 The length is a size constraint; only the actual data is persisted.
 
 To set a JSON value with ""java.lang.String"" in a PreparedStatement use a ""FORMAT JSON"" data format
-(""INSERT INTO TEST(ID, DATA) VALUES (?, ? FORMAT JSON)"").
-Without the data format VARCHAR values are converted to a JSON string values.
+(""INSERT INTO TEST(ID, DATA) VALUES (?, ? FORMAT JSON)"") or use
+""setObject(parameter, jsonText, H2Type.JSON)"" instead of ""setString()"".
+
+Without the data format VARCHAR values are converted to JSON string values.
+
+SQL/JSON null value ""JSON 'null'"" is distinct from the SQL null value ""NULL"".
 
 Order of object members is preserved as is.
 Duplicate object member names are allowed.
@@ -4597,7 +4645,7 @@ JSON
 "Data Types","UUID Type","
 @h2@ UUID
 ","
-Universally unique identifier. This is a 128 bit value.
+RFC 9562-compliant universally unique identifier. This is a 128 bit value.
 To store values, use ""PreparedStatement.setBytes"",
 ""setString"", or ""setObject(uuid)"" (where ""uuid"" is a ""java.util.UUID"").
 ""ResultSet.getObject"" will return a ""java.util.UUID"".
@@ -4606,6 +4654,7 @@ Please note that using an index on randomly generated data will
 result on poor performance once there are millions of rows in a table.
 The reason is that the cache behavior is very bad with randomly distributed data.
 This is a problem for any database system.
+To avoid this problem use UUID version 7 values.
 
 For details, see the documentation of ""java.util.UUID"".
 ","
@@ -4837,8 +4886,11 @@ ABS(CAST(I AS BIGINT))
 ACOS(numeric)
 ","
 Calculate the arc cosine.
-See also Java ""Math.acos"".
-This method returns a double.
+
+Argument must be between -1 and 1 inclusive.
+
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 ACOS(D)
 "
@@ -4847,8 +4899,11 @@ ACOS(D)
 ASIN(numeric)
 ","
 Calculate the arc sine.
-See also Java ""Math.asin"".
-This method returns a double.
+
+Argument must be between -1 and 1 inclusive.
+
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 ASIN(D)
 "
@@ -4857,8 +4912,9 @@ ASIN(D)
 ATAN(numeric)
 ","
 Calculate the arc tangent.
-See also Java ""Math.atan"".
-This method returns a double.
+
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 ATAN(D)
 "
@@ -4867,8 +4923,9 @@ ATAN(D)
 COS(numeric)
 ","
 Calculate the trigonometric cosine.
-See also Java ""Math.cos"".
-This method returns a double.
+
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 COS(ANGLE)
 "
@@ -4877,8 +4934,9 @@ COS(ANGLE)
 COSH(numeric)
 ","
 Calculate the hyperbolic cosine.
-See also Java ""Math.cosh"".
-This method returns a double.
+
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 COSH(X)
 "
@@ -4887,8 +4945,9 @@ COSH(X)
 @h2@ COT(numeric)
 ","
 Calculate the trigonometric cotangent (""1/TAN(ANGLE)"").
-See also Java ""Math.*"" functions.
-This method returns a double.
+
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 COT(ANGLE)
 "
@@ -4897,8 +4956,9 @@ COT(ANGLE)
 SIN(numeric)
 ","
 Calculate the trigonometric sine.
-See also Java ""Math.sin"".
-This method returns a double.
+
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 SIN(ANGLE)
 "
@@ -4907,8 +4967,9 @@ SIN(ANGLE)
 SINH(numeric)
 ","
 Calculate the hyperbolic sine.
-See also Java ""Math.sinh"".
-This method returns a double.
+
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 SINH(ANGLE)
 "
@@ -4917,8 +4978,9 @@ SINH(ANGLE)
 TAN(numeric)
 ","
 Calculate the trigonometric tangent.
-See also Java ""Math.tan"".
-This method returns a double.
+
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 TAN(ANGLE)
 "
@@ -4927,8 +4989,9 @@ TAN(ANGLE)
 TANH(numeric)
 ","
 Calculate the hyperbolic tangent.
-See also Java ""Math.tanh"".
-This method returns a double.
+
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 TANH(X)
 "
@@ -4937,8 +5000,9 @@ TANH(X)
 @h2@ ATAN2(numeric, numeric)
 ","
 Calculate the angle when converting the rectangular coordinates to polar coordinates.
-See also Java ""Math.atan2"".
-This method returns a double.
+
+This function returns a DECFLOAT(17) value if at least one argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 ATAN2(X, Y)
 "
@@ -5160,7 +5224,8 @@ CEIL(A)
 @h2@ DEGREES(numeric)
 ","
 See also Java ""Math.toDegrees"".
-This method returns a double.
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 DEGREES(A)
 "
@@ -5169,7 +5234,8 @@ DEGREES(A)
 EXP(numeric)
 ","
 See also Java ""Math.exp"".
-This method returns a double.
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 EXP(A)
 "
@@ -5186,8 +5252,11 @@ FLOOR(A)
 "Functions (Numeric)","LN","
 LN(numeric)
 ","
-Calculates the natural (base e) logarithm as a double value.
+Calculates the natural (base e) logarithm.
 Argument must be a positive numeric value.
+
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 LN(A)
 "
@@ -5195,7 +5264,7 @@ LN(A)
 "Functions (Numeric)","LOG","
 LOG({baseNumeric, numeric | @c@{numeric}})
 ","
-Calculates the logarithm with specified base as a double value.
+Calculates the logarithm with specified base.
 Argument and base must be positive numeric values.
 Base cannot be equal to 1.
 
@@ -5204,6 +5273,9 @@ In MSSQLServer mode the optional base is specified after the argument.
 
 Single-argument variant of LOG function is deprecated, use [LN](https://h2database.com/html/functions.html#ln)
 or [LOG10](https://h2database.com/html/functions.html#log10) instead.
+
+This function returns a DECFLOAT(17) value if at least one argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 LOG(2, A)
 "
@@ -5211,8 +5283,11 @@ LOG(2, A)
 "Functions (Numeric)","LOG10","
 LOG10(numeric)
 ","
-Calculates the base 10 logarithm as a double value.
+Calculates the base 10 logarithm.
 Argument must be a positive numeric value.
+
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 LOG10(A)
 "
@@ -5234,7 +5309,8 @@ ORA_HASH(A)
 @h2@ RADIANS(numeric)
 ","
 See also Java ""Math.toRadians"".
-This method returns a double.
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 RADIANS(A)
 "
@@ -5243,7 +5319,8 @@ RADIANS(A)
 SQRT(numeric)
 ","
 See also Java ""Math.sqrt"".
-This method returns a double.
+This function returns a DECFLOAT(17) value if its argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 SQRT(A)
 "
@@ -5261,7 +5338,8 @@ PI()
 POWER(numeric, numeric)
 ","
 See also Java ""Math.pow"".
-This method returns a double.
+This function returns a DECFLOAT(17) value if at least one argument has a DECFLOAT data type,
+or a DOUBLE PRECISION value otherwise. Calculations use double precision.
 ","
 POWER(A, B)
 "
@@ -5277,15 +5355,23 @@ RAND()
 "
 
 "Functions (Numeric)","RANDOM_UUID","
-@h2@ { RANDOM_UUID | UUID } ()
+@h2@ RANDOM_UUID([versionInt]) | UUID()
 ","
-Returns a new UUID with 122 pseudo random bits.
+Returns a new RFC 9562-compliant UUID with the specified version.
+If version is not specified, a default version will be used.
+Current default is 4, but it may be changed in future versions of H2.
 
+Version 4 is a UUID with 122 pseudo random bits.
 Please note that using an index on randomly generated data will
 result on poor performance once there are millions of rows in a table.
 The reason is that the cache behavior is very bad with randomly distributed data.
 This is a problem for any database system.
+
+Version 7 is a time-ordered UUID value with layout optimized for database systems.
+It contains 48-bit number of milliseconds seconds since midnight 1 Jan 1970 UTC with leap seconds excluded,
+additional 12-bit sub-millisecond timestamp fraction if available, and 62 pseudo random bits.
 ","
+RANDOM_UUID(7)
 RANDOM_UUID()
 "
 
@@ -5403,6 +5489,30 @@ UTF8TOSTRING(EXPAND(COMPRESS(STRINGTOUTF8('Test'))))
 Returns the value 0. This function can be used even if numeric literals are disabled.
 ","
 ZERO()
+"
+
+"Functions (Numeric)","GCD","
+@h2@ GCD(numeric, numeric [,...])
+","
+Returns the greatest common divisor of specified arguments.
+Arguments must have TINYINT, SMALLINT, INTEGER, BIGINT, or NUMERIC data type with scale 0.
+This function returns result of NUMERIC data type with scale 0.
+
+For aggregate function see [GCD_AGG](https://h2database.com/html/functions-aggregate.html#gcd_agg).
+","
+GCD(A, B)
+"
+
+"Functions (Numeric)","LCM","
+@h2@ LCM(numeric, numeric [,...])
+","
+Returns the least common multiple of specified arguments.
+Arguments must have TINYINT, SMALLINT, INTEGER, BIGINT, or NUMERIC data type with scale 0.
+This function returns result of NUMERIC data type with scale 0.
+
+For aggregate function see [LCM_AGG](https://h2database.com/html/functions-aggregate.html#lcm_agg).
+","
+LCM(A, B)
 "
 
 "Functions (String)","ASCII","
@@ -6391,6 +6501,9 @@ The default charset is the default value for this system, and the default field 
 
 The values are converted to text using the default string representation;
 if another conversion is required you need to change the select statement accordingly.
+BINARY, VARBINARY, and BLOB values are written as hexadecimal strings, because
+their default string representation is a lossy UTF-8 decoding. To read such a
+file back, list the columns in the ""binaryColumns"" option of CSVREAD.
 The parameter nullString is used when writing NULL (by default nothing is written
 when NULL appears). The default line separator is the default value for this
 system (system property ""line.separator"").
@@ -6495,6 +6608,52 @@ CALL DB_OBJECT_SQL('ROLE', 'MANAGER');
 CALL DB_OBJECT_SQL('TABLE', 'PUBLIC', 'MY_TABLE');
 "
 
+"Functions (System)","DB_OBJECT_SIZE","
+@h2@ DB_OBJECT_SIZE({'INDEX'|'TABLE'}, schemaNameString, objectNameString)
+","
+Returns the approximate amount of space used by the specified table (excluding its indexes) or index.
+Only size of version used by the current transaction is estimated.
+Size of large LOBs currently is not included into estimation.
+This function may be expensive since it has to load every page in the table or index.
+Use [DB_OBJECT_APPROXIMATE_SIZE](https://h2database.com/html/functions.html#db_object_approximate_size)
+for a faster coarse approximation.
+","
+CALL DB_OBJECT_SIZE('TABLE', 'PUBLIC', 'MY_TABLE');
+"
+
+"Functions (System)","DB_OBJECT_TOTAL_SIZE","
+@h2@ DB_OBJECT_TOTAL_SIZE('TABLE', schemaNameString, objectNameString)
+","
+Returns the approximate amount of space used by the specified table and all its indexes.
+Only size of version used by the current transaction is estimated.
+Size of large LOBs currently is not included into estimation.
+This function may be expensive since it has to load every page in the table and its indexes.
+Use [DB_OBJECT_APPROXIMATE_TOTAL_SIZE](https://h2database.com/html/functions.html#db_object_approximate_total_size)
+for a faster coarse approximation.
+","
+CALL DB_OBJECT_TOTAL_SIZE('TABLE', 'PUBLIC', 'MY_TABLE');
+"
+
+"Functions (System)","DB_OBJECT_APPROXIMATE_SIZE","
+@h2@ DB_OBJECT_APPROXIMATE_SIZE({'INDEX'|'TABLE'}, schemaNameString, objectNameString)
+","
+Returns the coarse approximate amount of space used by the specified table (excluding its indexes) or index.
+Only size of version used by the current transaction is estimated.
+Size of large LOBs currently is not included into estimation.
+","
+CALL DB_OBJECT_APPROXIMATE_SIZE('TABLE', 'PUBLIC', 'MY_TABLE');
+"
+
+"Functions (System)","DB_OBJECT_APPROXIMATE_TOTAL_SIZE","
+@h2@ DB_OBJECT_APPROXIMATE_TOTAL_SIZE('TABLE', schemaNameString, objectNameString)
+","
+Returns the coarse approximate amount of space used by the specified table and all its indexes.
+Only size of version used by the current transaction is estimated.
+Size of large LOBs currently is not included into estimation.
+","
+CALL DB_OBJECT_APPROXIMATE_TOTAL_SIZE('TABLE', 'PUBLIC', 'MY_TABLE');
+"
+
 "Functions (System)","DECODE","
 @c@ DECODE(value, whenValue, thenValue [,...])
 ","
@@ -6507,11 +6666,14 @@ CALL DECODE(RAND()>0.5, 0, 'Red', 1, 'Black');
 "
 
 "Functions (System)","DISK_SPACE_USED","
-@h2@ DISK_SPACE_USED(tableNameString)
+@c@ DISK_SPACE_USED(tableNameString)
 ","
 Returns the approximate amount of space used by the table specified.
+Only size of version used by the current transaction is estimated.
 Does not currently take into account indexes or LOB's.
 This function may be expensive since it has to load every page in the table.
+This function is deprecated,
+use [DB_OBJECT_SIZE](https://h2database.com/html/functions.html#db_object_size) instead of it.
 ","
 CALL DISK_SPACE_USED('my_table');
 "
@@ -6609,7 +6771,7 @@ LOCK_TIMEOUT()
 ","
 Returns the free memory in KB (where 1024 bytes is a KB).
 This method returns a long.
-The garbage is run before returning the value.
+The garbage collector is run before returning the value.
 Admin rights are required to execute this command.
 ","
 MEMORY_FREE()
@@ -6620,7 +6782,7 @@ MEMORY_FREE()
 ","
 Returns the used memory in KB (where 1024 bytes is a KB).
 This method returns a long.
-The garbage is run before returning the value.
+The garbage collector is run before returning the value.
 Admin rights are required to execute this command.
 ","
 MEMORY_USED()
@@ -7129,6 +7291,38 @@ If no rows are selected, the result is NULL.
 Aggregates are only allowed in select statements.
 ","
 ENVELOPE(X)
+"
+
+"Aggregate Functions (General)","GCD_AGG","
+@h2@ GCD_AGG(numeric)
+@h2@ [FILTER (WHERE expression)] @h2@ [OVER windowNameOrSpecification]
+","
+Returns the greatest common divisor of all values.
+Arguments must have TINYINT, SMALLINT, INTEGER, BIGINT, or NUMERIC data type with scale 0.
+This function returns result of NUMERIC data type with scale 0.
+NULL values are ignored in the calculation.
+If no rows are selected, the result is NULL.
+Aggregates are only allowed in select statements.
+
+For non-aggregate function see [GCD](https://h2database.com/html/functions.html#gcd).
+","
+GCD_AGG(V)
+"
+
+"Aggregate Functions (General)","LCM_AGG","
+@h2@ LCM_AGG(numeric)
+@h2@ [FILTER (WHERE expression)] @h2@ [OVER windowNameOrSpecification]
+","
+Returns the least common multiple of all values.
+Arguments must have TINYINT, SMALLINT, INTEGER, BIGINT, or NUMERIC data type with scale 0.
+This function returns result of NUMERIC data type with scale 0.
+NULL values are ignored in the calculation.
+If no rows are selected, the result is NULL.
+Aggregates are only allowed in select statements.
+
+For non-aggregate function see [LCM](https://h2database.com/html/functions.html#lcm).
+","
+LCM_AGG(V)
 "
 
 "Aggregate Functions (Binary Set)","COVAR_POP","

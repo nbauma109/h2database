@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -119,7 +119,14 @@ public final class Store {
                 // use a larger page split size to improve the compression ratio
                 builder.pageSplitSize(64 * 1024);
             }
-            builder.backgroundExceptionHandler((t, e) -> db.setBackgroundException(DbException.convert(e)));
+            builder.backgroundExceptionHandler((t, e) -> {
+                DbException dbException = DbException.convert(e);
+                db.setBackgroundException(dbException);
+                if (!Utils.isBackgroundThread()) {
+                    db.shutdownImmediately();
+                }
+                throw dbException;
+            });
             // always start without background thread first, and if necessary,
             // it will be set up later, after db has been fully started,
             // otherwise background thread would compete for store lock
@@ -247,7 +254,11 @@ public final class Store {
      * Close the store, without persisting changes.
      */
     public void closeImmediately() {
-        mvStore.closeImmediately();
+        try {
+            transactionStore.closeImmediately();
+        } finally {
+            mvStore.closeImmediately();
+        }
     }
 
     /**
@@ -281,7 +292,7 @@ public final class Store {
      * Prepare a transaction.
      *
      * @param session the session
-     * @param transactionName the transaction name (may be null)
+     * @param transactionName the transaction name (can be null)
      */
     public void prepareCommit(SessionLocal session, String transactionName) {
         Transaction t = session.getTransaction();
@@ -340,54 +351,14 @@ public final class Store {
      */
     public void close(int allowedCompactionTime) {
         try {
-            FileStore<?> fileStore = mvStore.getFileStore();
-            if (!mvStore.isClosed() && fileStore != null) {
-                boolean compactFully = allowedCompactionTime == -1;
-                if (fileStore.isReadOnly()) {
-                    compactFully = false;
-                } else {
-                    transactionStore.close();
-                }
-                if (compactFully) {
-                    allowedCompactionTime = 0;
-                }
-
-                String fileName = null;
-                FileStore<?> targetFileStore = null;
-                if (compactFully) {
-                    fileName = fileStore.getFileName();
-                    String tempName = fileName + Constants.SUFFIX_MV_STORE_TEMP_FILE;
-                    FileUtils.delete(tempName);
-                    targetFileStore = fileStore.open(tempName, false);
-                }
-
-                mvStore.close(allowedCompactionTime);
-
-                if (compactFully && FileUtils.exists(fileName)) {
-                    // the file could have been deleted concurrently,
-                    // so only compact if the file still exists
-                    compact(fileName, targetFileStore);
-                }
-            }
+            transactionStore.close();
+            mvStore.close(allowedCompactionTime);
         } catch (MVStoreException e) {
             mvStore.closeImmediately();
             throw DbException.get(ErrorCode.IO_EXCEPTION_1, e, "Closing");
         }
     }
 
-
-    private static void compact(String sourceFilename, FileStore<?> targetFileStore) {
-        MVStore.Builder targetBuilder = new MVStore.Builder().compress().adoptFileStore(targetFileStore);
-        try (MVStore targetMVStore = targetBuilder.open()) {
-            FileStore<?> sourceFileStore = targetFileStore.open(sourceFilename, true);
-            MVStore.Builder sourceBuilder = new MVStore.Builder();
-            sourceBuilder.readOnly().adoptFileStore(sourceFileStore);
-            try (MVStore sourceMVStore = sourceBuilder.open()) {
-                MVStoreTool.compact(sourceMVStore, targetMVStore);
-            }
-        }
-        MVStoreTool.moveAtomicReplace(targetFileStore.getFileName(), sourceFilename);
-    }
 
     /**
      * Start collecting statistics.

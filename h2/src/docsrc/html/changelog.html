@@ -1,6 +1,6 @@
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">
 <!--
-Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
 and the EPL 1.0 (https://h2database.com/html/license.html).
 Initial Developer: H2 Group
 -->
@@ -21,7 +21,327 @@ Change Log
 
 <h2>Next Version (unreleased)</h2>
 <ul>
-<li>Nothing yet
+    <li>PR # 4695: User-defined table functions fail when the result has an ENUM, ROW, GEOMETRY(type) or parameterized ARRAY column</li>
+    <li>Issue #4318: Nested IN subqueries are very slow after the transaction changed their tables</li>
+    <li>Issue #4608: MERGE locks every matched row before testing WHEN MATCHED AND</li>
+    <li>Issue #4062: INSERT ... ON DUPLICATE KEY UPDATE fails with NullPointerException or updates wrong rows when a column of the conflicting key is not listed or set to DEFAULT</li>
+    <li>PR # 4694: CREATE LINKED TABLE fails for a table with an ARRAY column</li>
+    <li>CSVREAD skips rows of a file with a single column if the value is an unquoted nullString</li>
+    <li>MERGE USING ignores source rows when a part of the ON condition without columns is not true</li>
+    <li>Issue #4673: Fix regression in outstanding transaction handling on restart to preserve atomicity</li>
+    <li>IN, ANY and ALL with a subquery return UNKNOWN when a row or array has a NULL element even if another element decides the comparison</li>
+    <li>Issue #4135: Math functions return DECFLOAT for DECFLOAT arguments</li>
+    <li>PR #4069: Online backup reliability improvement</li>
+    <li>Issue #4655: Synonyms are lost by a SCRIPT backup and after renaming their table</li>
+    <li>Column = ALL (subquery) returns no rows when the column has an index and the subquery returns no rows</li>
+    <li>Issue #4104: DEFAULT or ON UPDATE expression with reference to some table or view can corrupt metadata</li>
+</ul>
+
+<h2>Version 2.6.260 (2026-12-18)</h2>
+<ul>
+    <li>PR #4643: TRANSLATE does not remove characters without a corresponding replacement character</li>
+    <li>PR #4642: LIKE with a pattern from a column returns NULL for all rows after a row whose pattern ends with the escape character</li>
+    <li>PR #4632: INTERSECT returns duplicate rows when the right query has FETCH, OFFSET or DISTINCT ON</li>
+    <li>PR #4624: JOIN ... USING or NATURAL JOIN on a common column of a previous RIGHT JOIN compares the column of the wrong table</li>
+    <li>Issue #4471: Self-referencing foreign keys are not updated when multiple primary keys change</li>
+    <li>Issue #3721: TO_DATE and TO_CHAR with MON use longer abbreviated month names such as SEPT in some English locales</li>
+    <li>Issue #4618: Synonyms: SELECT rejects the table name as column qualifier, UPDATE and DELETE reject the synonym name</li>
+    <li>Issue #4129: OR comparisons between boolean and numeric values fail in compatibility modes</li>
+    <li>PR #4590: RIGHT JOIN ... USING or NATURAL RIGHT JOIN returns wrong values of a common column when the left table already has common columns of a previous join</li>
+    <li>Issue #4570: MVStore.close() reuses the space of a chunk freed by the last commit before syncing</li>
+    <li>Issue #4566: getObject(column, Interval.class) and Java functions with Interval parameters drop the sign of negative intervals</li>
+    <li>Issue #4562: Read updated representations of equivalent secondary index values from the visible row</li>
+    <li>Issue #4561: Preserve comparison-equivalent row values when sorted results are stored on disk</li>
+    <li>PR #4579: Read large pending pages from a consistent buffer source.</li>
+    <li>Issue #4456: Index type different than query could lead to missing row</li>
+    <li>Issue #4580: Re-executed query with IN condition on an index column returns deleted rows (stale IndexCursor)</li>
+    <li>PR #4573: Avoid possible &quot;chunk not found&quot; during automatic table analysis</li>
+    <li>Issue #4518: write chunk metadata (incomplete) right after chunk creation</li>
+    <li>Issue #4553: A power failure shortly after an update can leave an MVStore file that cannot be opened</li>
+    <li>Issue #4559: NEXT VALUE FOR returns the same value for every row of a query with a window function</li>
+    <li>Issue #4535: Lock wait never times out and uses a full CPU core when the lock owner has rolled back to a savepoint
+                        earlier in its transaction (for example, after a failed statement or INSERT ... ON DUPLICATE KEY UPDATE)</li>
+    <li>Issue #1755: TestQueryCache is not reliable on Travis</li>
+    <li>Issue #4558: Preserve version until corresponding chunk is serialized</li>
+    <li>Issue #4551: COVAR_POP, COVAR_SAMP, CORR and REGR_* return wrong results for values with a large common offset</li>
+    <li>Issue #4549: Deadlock between two transactions: the one that should continue sometimes fails too, with "Transaction was illegally transitioned from CLOSED to ROLLING_BACK"</li>
+    <li>Issue #4546: Values of ROW fields are converted to the data type of an earlier field and stored wrong without an error</li>
+    <li>Issue #4251: Next sequence value incorrect when grouping in select</li>
+    <li>Issue #4325: JSON array constructor by query cannot handle set operations in argument queries</li>
+    <li>Issue #4528: DirectRecover script still fails for ARRAY, ROW and ENUM columns and loses the rows of unreadable pages without a message</li>
+    <li>Issue #4541: SHUTDOWN COMPACT reports success when the compaction failed</li>
+    <li>Issue #4526: DirectRecover sometimes writes a script without any data: The file is locked</li>
+    <li>Issue #4539: SHUTDOWN COMPACT that fails leaves its copy threads running, so the JVM does not exit</li>
+    <li>Issue #4523: 2.5.252: joins over INFORMATION_SCHEMA constraint tables are ~70x slower since meta indexes are visible to the planner</li>
+    <li>Issue #4238: Respect case-insensitive identifiers in ON DUPLICATE KEY UPDATE</li>
+    <li>Issue #4531: Recover changes binary values: BINARY VARYING, BINARY, BLOB and JAVA_OBJECT columns are restored wrong or not at all</li>
+    <li>Issue #4529: Refused Restore or Backup releases the file lock of a database opened with nioMapped:, async:, retry: or split:</li>
+    <li>Issue #4491: Restore over an open database loses committed rows without an error</li>
+    <li>Issue #4513: Recover with assertions enabled stops at an unreadable leaf page</li>
+    <li>Issue #4228: Parameter in WITH clause of prepared statement is not updated</li>
+    <li>Issue #4488: Recover script restores no rows for tables with ROW columns</li>
+    <li>Issue #4504: 2.5.x: deleting rows leaks pages, so the database file grows without bound</li>
+    <li>Issue #4480: SCRIPT reads each table at a different moment (default READ COMMITTED), so a backup taken while transactions commit restores with duplicated and missing rows</li>
+    <li>Issue #4507: Use an IN list on a later index column when the preceding index columns are fixed by equality</li>
+    <li>Issue #4444: Recover script fails or restores wrong values for ENUM columns</li>
+    <li>Issue #4237: WHERE does not reject window functions, but returns zero records instead</li>
+    <li>Issue #4489: Recover silently skips pages it cannot read</li>
+    <li>Issue #3764: AssertionError in MVStore.closeStore(): oldestVersionToKeep.get() != currentVersion</li>
+    <li>Issue #4501: LAZY_QUERY_EXECUTION evaluates a joined derived table again for every row</li>
+    <li>PR #4389: Fix ANALYZE being skipped when a query timeout is set, and handle cancellation of explicit ANALYZE statements.</li>
+    <li>Fix reading pre-2.5 transaction values during MVStore compaction and recovery</li>
+    <li>Issue #4479: persisted WRITE_DELAY restored when database reopens</li>
+    <li>Issue #4457: Invalid chunk after abrupt shutdown preclude subsequent file space reuse</li>
+    <li>Issue #4446: Committed data lost after reopening a crashed database once RETENTION_TIME elapsed (stale store header)</li>
+    <li>Issue #3958: org.h2.tools.Recover not dealing with Arrays correctly</li>
+    <li>Issue #4222: "Generated column cannot be assigned" when database is recovered from sql script</li>
+    <li>Issue #4354: H2 database Upgrade utility fails for recent 2.* versions</li>
+    <li>Issue #4230: BuildBase.java calls javadoc without respecting JAVA_HOME</li>
+    <li>Issue #4438: No error when GROUP BY column has the same name as a select alias</li>
+    <li>Issue #4436: SUM() of a negated typed NULL fails with "SUM or AVG on wrong data type"</li>
+    <li>Issue #3971: DROP ALL OBJECTS doesn't drop local temporary tables</li>
+    <li>Issue #3961: CREATE TABLE succeeds or fails depending on the order of the CONSTRAINT statements</li>
+    <li>Issue #3104: TO_CHAR() can format hexadecimal numbers only up to 32 bits</li>
+    <li>Issue #4187: Duplicate table aliases should throw own exception</li>
+    <li>Issue #2433: DROP SEQUENCE does not check domain constraints</li>
+    <li>Issue #4455: Fix SELECT DISTINCT ... ORDER BY ... DESC LIMIT n returning wrong values when the optimizer uses an ascending index to find distinct values.
+    </li>
+</ul>
+
+<h2>Version 2.5.252 (2026-09-23)</h2>
+<ul>
+    <li>Issue #4376: Reading INFORMATION_SCHEMA.COLUMNS fails with a NPE while any materialized view exists</li>
+    <li>Issue #4380: creating a MATERIALIZED VIEW makes a persistent database permanently unopenable</li>
+    <li>Issue #4395: disallow constraints between temporary and permanent tables</li>
+    <li>Issue #4405: SecureFileStore.readFully() may skip decryption</li>
+    <li>Issue #4414: TestScript fails in functions/numeric/log.sql on AArch64</li>
+    <li>Issue #4407: Csv - properly write NULL marker (escape)</li>
+    <li>PR #4412: Security - Lack of deserialization filter</li>
+    <li>Issue #4409: Prohibit use of session variables in FETCH and OFFSET for view definition</li>
+    <li>Issue #4406: Fix handling of session-time-zone expressions in views</li>
+    <li>Issue #4394: StringIndexOutOfBoundsException thrown by TO_CHAR function</li>
+    <li>Issue #4241: LENGTH(), CHAR_LENGTH(), and CHARACTER_LENGTH() now return the number of bytes instead of the number of characters in a decoded string for binary values</li>
+    <li>Issue #4396: Repeated ORDER BY expression corrupts a disk-backed result</li>
+    <li>Issue #4391: Restore notification of waiting transactions on a rollback</li>
+    <li>Issue #4387: "Double mark" corruption on reopen after SHUTDOWN</li>
+    <li>PR #4386: MVStore - Empty commit as the last one before store closure (H2 is not affected)</li>
+    <li>PR #4381: Security - URL injection issue</li>
+</ul>
+
+<h2>Version 2.5.250 (2026-08-29)</h2>
+<ul>
+<li>Issue #4345: Comment on View Column is not persisted and not exported to database dump (with SCRIPT TO)
+</li>
+<li>PR #4363: Fixed: Server should be stopped every time db init fails
+</li>
+<li>PR #4374: Fixed: Data race causing spurious "Position 0" during chunk rewriting
+</li>
+<li>Issue #4353: Wrong composite index being chosen
+</li>
+<li>PR #4359: Fixed casting issue: skipped Index Condition Pushdown optimization for lossy conversions
+</li>
+<li>Issue #4352: Fix race between metatable generation and transaction closure
+</li>
+<li>Issue #4321: Fix SCRIPT tool COLUMNS option placement
+</li>
+<li>PR #4343: Stop on panic exception to prevent store corruption
+</li>
+<li>PR #4340: Eliminate concurrent access to MVStore.versions
+</li>
+<li>PR #4317: Fix case for ChunkNotFound. MVStore performance improvements.
+</li>
+<li>Issue #4302: org.h2.jdbc.JdbcSQLIntegrityConstraintViolationException: Check constraint invalid
+</li>
+<li>Issue #4293: Data Race in org.h2.mvstore.tx.TransactionStore.registerTransaction
+</li>
+<li>Issue #4299: READ_COMMITTED isolation level sometimes doesn't see uncommitted changes from the same transaction 2.4.240
+</li>
+<li>Issue #4048: Assertion error in shrinkStoreIfPossible
+</li>
+<li>Issue #4304: DROP SCHEMA &amp; DROP ALL OBJECTS is broken if a materialized view is present in the schema
+</li>
+<li>Issue #4297: fix race in VersionedBitSet
+</li>
+<li>Issue #4286: faulty assertion caused failure in SHUTDOWN COMPACT
+</li>
+</ul>
+
+<h2>Version 2.4.240 (2025-09-22)</h2>
+<ul>
+<li>PR #4273: SHUTDOWN COMPACT: parallel map copy (&frac14; cores default, override with h2.compactThreads)
+</li>
+<li>PR #4258: Fix compaction of encrypted databases
+</li>
+<li>Issue #4263: Documentation: SET TRUNCATE_LARGE_LENGTH is broken
+</li>
+<li>Issue #4208: Lost update when attempting to atomically increment a value using SELECT FOR UPDATE
+</li>
+<li>PR #4133: DROP SYNONYM isn't dropping the synonym right away
+</li>
+<li>PR #4256: Support KANZI and BZIP2 in RunScript
+</li>
+<li>PR #4254: feat: direct recovery into a compressed SQL file using pipes
+</li>
+<li>Issue #4247: Compaction causes missing chunks and data loss
+</li>
+<li>Issue #4217: JdbcPreparedStatement ignores query fetch size
+</li>
+<li>Issue #4225: Incompatibility in FullTextLucene with Lucene version 10.x onward
+</li>
+<li>Issue #4198: NullPointerException when running MERGE statement with correlated subquery in ON clause
+</li>
+<li>Issue #4191: Recover JSON column fail
+</li>
+<li>PR #4184: Code cleanup
+</li>
+<li>PR #4182: GCD, LCM, GCD_AGG, and LCM_AGG functions
+</li>
+<li>Issue #4178: SELECT MIN/MAX(_ROWID_) can be optimized
+</li>
+<li>Issue #4179: Support for SQL Server DATETIMEOFFSET data type
+</li>
+<li>PR #4177: Code cleanup around Table.getConstraints()/getIndexes()
+</li>
+<li>Issue #4021: h2 does not correctly report the name of a violated unique constraint
+</li>
+<li>PR #4168: simplify Store#close
+</li>
+<li>Issue #4161: h2 uses wrong index
+</li>
+<li>Issue #4159: Consider storing NO ACTION in the INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS columns
+when this is the declaration
+</li>
+<li>Issue #4152: NPE in convertToTimestampTimeZone on timestamp comparison
+</li>
+<li>PR #4150: fix:Fix some errors in the javadoc
+</li>
+<li>PR #4149: fix:Possible overflow issues with CacheLongKeyLIRS.getMisses()
+</li>
+<li>Issue #4144: [2.3.232] Regression in ORDER BY ... DESC with WHERE ... IN and OR clauses
+</li>
+<li>Issue #4139: Oracle compatibility mode: unexpected Column alias is not specified exception in CTE
+</li>
+<li>Issue #4136: ArrayIndexOutOfBoundsException with compound index
+</li>
+<li>Issue #4124: java.lang.NullPointerException: Cannot invoke "String.equals(Object)" because "[0]" is null
+</li>
+<li>Issue #4116: Optimizer chooses wrong execution plan in some cases when index-sorted optimization is possible
+</li>
+<li>Issue #4114: Regression when using CAST expressions in ROW IN predicates
+</li>
+<li>Issue #4111: ALTER TYPE name ADD VALUE new_enum_value is not supported
+</li>
+</ul>
+
+<h2>Version 2.3.232 (2024-08-11)</h2>
+<ul>
+<li>Issue #4005: Add optional version to RANDOM_UUID function and generator of version 7 in addition to existing version 4
+</li>
+<li>Issue #3945: Column not found in correlated subquery, when referencing outer column from LEFT JOIN .. ON clause
+</li>
+<li>Issue #4097: StackOverflowException when using multiple SELECT statements in one query (2.3.230)
+</li>
+<li>Issue #3982: Potential issue when using ROUND
+</li>
+<li>Issue #3894: Race condition causing stale data in query last result cache
+</li>
+<li>Issue #4075: infinite loop in compact
+</li>
+<li>Issue #4091: Wrong case with linked table to postgresql
+</li>
+<li>Issue #4088: BadGrammarException when the same alias is used within two different CTEs
+</li>
+<li>Issue #4079: [2.3.230] Regression in ORDER BY ... DESC on dates
+</li>
+</ul>
+
+<h2>Version 2.3.230 (2024-07-15)</h2>
+<ul>
+<li>Issue #4091: Wrong case with linked table to postgresql
+</li>
+<li>Issue #2752: Fix for "double mark" error at database backup opening
+</li>
+<li>Issue #4052: Allow 0 as a valid chunk id
+</li>
+<li>Issue #4012: Fix "Chunk not found" database corruption by ensure proper prologue/epilogue for every SQL statement in JDBC ";" - separated list
+</li>
+<li>Issue #3960: Fix NPE in page rewrite
+</li>
+<li>Issue #3909: Reduce resource consumption of too aggressive disk space housekeeping
+</li>
+<li>Issue #701: An available index is never used for ordering, when the requested order is DESC
+</li>
+<li>Issue #4036: NULLS NOT DISTINCT constraint changed after column dropped
+</li>
+<li>Issue #4033: Wrong array produced when using ARRAY_AGG() on UNNEST(ARRAY[CAST(? AS INT)]) expression
+in a PreparedStatement
+</li>
+<li>Issue #3909: Maintenance taking too much resources since 2.2.222
+</li>
+<li>Issue #4010: org.h2.jdbc.JdbcConnection.getTypeMap() returns null
+</li>
+<li>PR #4007: Update pom.xml related to CVE-2024-1597
+</li>
+<li>Issue #3907: MvStoreTool unable to Repair() or Rollback() [2.1.214]
+</li>
+<li>RP #3997: Server-side batch execution for prepared statements
+</li>
+<li>Issue #3106: Trailing commas in SELECT are accepted by the parser
+</li>
+<li>PR #3992: Add IPv6 support to H2 Console
+</li>
+<li>Issue #3966: Unable to insert null into a JSON column
+</li>
+<li>Issue #3554: Regression in 2.1.214 when joining 2 recursive CTE containing bind values
+</li>
+<li>PR #3989: Refactor CTE-related code and reduce recompilations
+</li>
+<li>Issue #3987: Allow empty &lt;with column list&gt;
+</li>
+<li>Issue #822: WITH clauses' column aliases are not maintained correctly when selecting from CTE from within a derived
+table
+</li>
+<li>Issue #910: Common Table Expressions (CTE) inside WITH should have their own identifier scope
+</li>
+<li>Issue #3981: Unexpected result when using trigonometric functions
+</li>
+<li>Issue #3983: INVISIBLE columns should be ignored in INSERT statement without explicit column list
+</li>
+<li>Issue #3960: NullPointerException when executing batch insert
+</li>
+<li>Issue #3972: Constraints of local temporary tables aren't listed in INFORMATION_SCHEMA
+</li>
+<li>PR #3973: Fix Tool.showUsage() for GUIConsole
+</li>
+<li>Issue #3968: Add possibility to get index size on disk
+</li>
+<li>Issue #3909: Maintenance taking too much resources since 2.2.222
+</li>
+<li>Issue #3950: JdbcSQLIntegrityConstraintViolationException: Unique index or primary key violation
+</li>
+<li>PR #3947: Compound index search fix
+</li>
+<li>Issue #3940: Wrong estimation of a query execution cost with spatial index
+</li>
+<li>Issue #3931: MVStoreTool -dump throws a NullPointerException or returns binary data
+</li>
+<li>Issue #3910: Small error in the tutorial regarding full text search
+</li>
+<li>PR #3915: Improving search by compound indexes
+</li>
+<li>RP #3893: Fixed unit test is support en_GB locale
+</li>
+<li>Issue #2834: MERGE INTO fails with an error "Timeout trying to lock table"
+</li>
+<li>Issue #3883: Performance regression in 2.2.222
+</li>
+<li>PR #3879: Require Java 11
+</li>
+</ul>
+
+<h2>Version 2.2.224 (2023-09-17)</h2>
+<ul>
+<li>Issue #3883 Performance regression in 2.2.222
 </li>
 </ul>
 
@@ -34,6 +354,8 @@ Change Log
 <h2>Version 2.2.222 (2023-08-22)</h2>
 <ul>
 <li>Fixed race condition in MVStore causing database corruption &quot;File corrupted in chunk ###&quot;
+</li>
+<li>PR #3873: ToC cache is effectively not used after the first shutdown
 </li>
 <li>Issue #3868: INFORMATION_SCHEMA.SESSIONS.ISOLATION_LEVEL returns isolation level of the current session in all rows
 </li>
@@ -285,130 +607,6 @@ Then error occurred.
 <li>PR #3384: Remove abandoned Java to C converter and fix some warnings from Sonatype Lift
 </li>
 <li>PR #3382: Use secure parser in H2AuthConfigXml to avoid future reports
-</li>
-</ul>
-
-<h2>Version 2.1.210 (2022-01-17)</h2>
-<ul>
-<li>PR #3381: Add IDENTITY() and SCOPE_IDENTITY() to LEGACY mode
-</li>
-<li>Issue #3376: Data cannot be read after insert of clob data > MAX_LENGTH_INPLACE_LOB with data change delta table
-</li>
-<li>PR #3377: Add -webExternalNames setting and fix WebServer.getConnection()
-</li>
-<li>PR #3367: Use faster checks of dimension systems of geometries
-</li>
-<li>PR #3369: Added v2 changes in migration docs
-</li>
-<li>Issue #3361: MemoryEstimator.estimateMemory() can return negative size
-</li>
-<li>PR #3362: Use BufferedReader instead of BufferedInputStream to avoid Illegal seek exception
-</li>
-<li>Issue #3353: Wrong rownum() scope for DML with change delta table
-</li>
-<li>PR #3352: make Javadoc happier
-</li>
-<li>Issue #3344: Changelog could link to github issue
-</li>
-<li>Issue #3340: JDBC index type seems wrong
-</li>
-<li>Issue #3336: FT_INIT error when mode=MySQL
-</li>
-<li>Issue #3334: Regression with CREATE ALIAS - Parameter "#2" is not set
-</li>
-<li>Issue #3321: Insert Primary Key after import CSV Data does not work
-</li>
-<li>PR #3323: Tokenize SQL before parsing and preserve tokens for recompilation
-</li>
-<li>PR #3320: Add Servlet 5-compatible servlet for H2 Console
-</li>
-<li>Issue #918: Parser fails recognising set operations in correlated subqueries
-</li>
-<li>Issue #2050: PostgreSQL with recursive fail with union in the final query
-</li>
-<li>PR #3316: Update copyright years
-</li>
-<li>PR #3315: Never put read locks into lockSharedSessions and other minor changes
-</li>
-<li>Issue #492: H2 does not correctly parse &lt;parenthesized joined table&gt;
-</li>
-<li>Issue #3311: Parser creates wrong join graph in some cases and uses wrong tables for column mapping
-</li>
-<li>FORCE_JOIN_ORDER setting is removed
-</li>
-<li>Issue #1983: Official build script is not compatible with Java 13
-</li>
-<li>PR #3305: Add UNIQUE(VALUE) and remove some non-standard keywords
-</li>
-<li>PR #3299: Remove useless StringBuilder.toString() call
-</li>
-<li>PR #3298: Delete unused sqlTypes array
-</li>
-</ul>
-
-<h2>Version 2.0.206 (2022-01-04)</h2>
-<ul>
-<li>Issue #3322: Create linked table fails when the table contains a Geometry with a data type specified
-</li>
-<li>Issue #3297: Unexpected GROUP BY results with indexed IGNORECASE column
-</li>
-</ul>
-
-<h2>Version 2.0.204 (2021-12-21)</h2>
-<ul>
-<li>Issue #3291: Add Legacy and Strict modes
-</li>
-<li>Issue #3287: SELECT statement works on 1.4.200 but fails on 2.0.202 with "Column XYZ must be in the GROUP BY list"
-</li>
-<li>PR #3284: Remove unused UNDO_LOG setting
-</li>
-<li>Issue #3251: Table with GEOMETRY column can't have a TriggerAdapter-based trigger any more
-</li>
-<li>PR #3281: DateTimeFormatter-based FORMATDATETIME and PARSEDATETIME and other changes
-</li>
-<li>Issue #3246: Spatial predicates with comparison are broken in MySQL compatibility mode
-</li>
-<li>Issue #3270: org.h2.jdbc.JdbcSQLFeatureNotSupportedException: Feature not supported: "Unsafe comparison or cast"
-</li>
-<li>Issue #3268 / PR #3275: Add TO_DATE and TO_TIMESTAMP to PostgreSQL compatibility mode
-</li>
-<li>PR #3274: Remove some dead code and unused params
-</li>
-<li>Issue #3266: Oracle compatibility NUMBER without precision and scale should have variable scale
-</li>
-<li>Issue #3263: Unable to store BigDecimal with negative scale in NUMERIC(19,6) column
-</li>
-<li>PR #3261: Small optimization for MIN and MAX
-</li>
-<li>Issue #3258 / PR #3259: Prevent incorrect optimization of COUNT(*) and other changes
-</li>
-<li>PR #3255: Throw proper exception when type of argument isn't known
-</li>
-<li>Issue #3249: Multi-column assignment with subquery throws exception when subquery doesn't return any rows
-</li>
-<li>PR #3248: Remove redundant uniqueness check, correct version in pom
-</li>
-<li>PR #3247: Avoid AIOBE exception in TestCrashAPI and in Transaction
-</li>
-<li>Issue #3241: ResultSetMetaData::getColumnTypeName should produce the correct ARRAY type
-</li>
-<li>Issue #3204: H2 Tools Web Console: Unicode 32
-</li>
-<li>Issue #3227: Regression when referencing outer joined column from correlated subquery
-</li>
-<li>Issue #3237: Can no longer cast CHAR(n) to BOOLEAN with n > 1
-</li>
-<li>Issue #3235: Regression in IN predicate with empty in list
-</li>
-<li>Issue #3236: NullPointerException in DatabaseMetaData::getIndexInfo when querying the info for views
-</li>
-<li>Issue #3233: General error when using NULL predicate on _ROWID_ column
-</li>
-<li>Issue #3223: TRUNC(v, p) with negative precisions no longer works
-</li>
-<li>Issue #3221: NullPointerException when creating domain
-</li>
-<li>Issue #3186: ResultSetMetaData.getSchemaName() returns empty string for aliased columns
 </li>
 </ul>
 

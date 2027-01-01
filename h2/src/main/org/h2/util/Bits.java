@@ -9,7 +9,7 @@ import java.util.UUID;
 
 /**
  * Manipulations with bytes and arrays. This class can be overridden in
- * multi-release JAR with more efficient implementation for a newer versions of
+ * multi-release JAR with more efficient implementation for newer versions of
  * Java.
  */
 public final class Bits {

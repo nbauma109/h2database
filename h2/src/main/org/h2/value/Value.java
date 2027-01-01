@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -12,6 +12,7 @@ import java.io.Reader;
 import java.io.StringReader;
 import java.lang.ref.SoftReference;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -376,10 +377,13 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
 
     private static SoftReference<Value[]> softCache;
 
-    static final BigDecimal MAX_LONG_DECIMAL = BigDecimal.valueOf(Long.MAX_VALUE);
+    /**
+     * The largest BIGINT value, as a BigDecimal.
+     */
+    public static final BigDecimal MAX_LONG_DECIMAL = BigDecimal.valueOf(Long.MAX_VALUE);
 
     /**
-     * The smallest Long value, as a BigDecimal.
+     * The smallest BIGINT value, as a BigDecimal.
      */
     public static final BigDecimal MIN_LONG_DECIMAL = BigDecimal.valueOf(Long.MIN_VALUE);
 
@@ -387,19 +391,19 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
      * Convert a value to the specified type without taking scale and precision
      * into account.
      */
-    static final int CONVERT_TO = 0;
+    public static final int CONVERT_TO = 0;
 
     /**
      * Cast a value to the specified type. The scale is set if applicable. The
      * value is truncated to a required precision.
      */
-    static final int CAST_TO = 1;
+    public static final int CAST_TO = 1;
 
     /**
      * Cast a value to the specified type for assignment. The scale is set if
      * applicable. If precision is too large an exception is thrown.
      */
-    static final int ASSIGN_TO = 2;
+    public static final int ASSIGN_TO = 2;
 
     /**
      * Returns name of the specified data type.
@@ -824,7 +828,7 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
      * Returns this value as a Java {@code boolean} value.
      *
      * @throws DbException
-     *             if this value is {@code NULL} or cannot be casted to
+     *             if this value is {@code NULL} or cannot be cast to
      *             {@code BOOLEAN}
      * @return value
      * @see #isTrue()
@@ -838,7 +842,7 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
      * Returns this value as a Java {@code byte} value.
      *
      * @throws DbException
-     *             if this value is {@code NULL} or cannot be casted to
+     *             if this value is {@code NULL} or cannot be cast to
      *             {@code TINYINT}
      * @return value
      */
@@ -850,7 +854,7 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
      * Returns this value as a Java {@code short} value.
      *
      * @throws DbException
-     *             if this value is {@code NULL} or cannot be casted to
+     *             if this value is {@code NULL} or cannot be cast to
      *             {@code SMALLINT}
      * @return value
      */
@@ -862,7 +866,7 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
      * Returns this value as a Java {@code int} value.
      *
      * @throws DbException
-     *             if this value is {@code NULL} or cannot be casted to
+     *             if this value is {@code NULL} or cannot be cast to
      *             {@code INTEGER}
      * @return value
      */
@@ -874,12 +878,16 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
      * Returns this value as a Java {@code long} value.
      *
      * @throws DbException
-     *             if this value is {@code NULL} or cannot be casted to
+     *             if this value is {@code NULL} or cannot be cast to
      *             {@code BIGINT}
      * @return value
      */
     public long getLong() {
         return convertToBigint(null).getLong();
+    }
+
+    public BigInteger getBigInteger() {
+        return getBigDecimal().toBigInteger();
     }
 
     public BigDecimal getBigDecimal() {
@@ -890,7 +898,7 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
      * Returns this value as a Java {@code float} value.
      *
      * @throws DbException
-     *             if this value is {@code NULL} or cannot be casted to
+     *             if this value is {@code NULL} or cannot be cast to
      *             {@code REAL}
      * @return value
      */
@@ -902,7 +910,7 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
      * Returns this value as a Java {@code double} value.
      *
      * @throws DbException
-     *             if this value is {@code NULL} or cannot be casted to
+     *             if this value is {@code NULL} or cannot be cast to
      *             {@code DOUBLE PRECISION}
      * @return value
      */
@@ -1452,10 +1460,10 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
         case REAL:
         case DECFLOAT:
             return ValueBoolean.get(getSignum() != 0);
-        default:
-            throw getDataConversionError(BOOLEAN);
         case NULL:
             throw DbException.getInternalError();
+        default:
+            throw getDataConversionError(BOOLEAN);
         }
     }
 
@@ -1575,7 +1583,7 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
     }
 
     /**
-     * Converts this value to a INT value. May not be called on a NULL value.
+     * Converts this value to INT value. May not be called on a NULL value.
      *
      * @param column
      *            the column, used for to improve the error message if
@@ -2379,7 +2387,20 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
         return result;
     }
 
-    private ValueJson convertToJson(TypeInfo targetType, int conversionMode, Object column) {
+    /**
+     * Converts this value to a JSON value. May not be called on a NULL
+     * value.
+     *
+     * @param targetType
+     *            the type of the returned value
+     * @param conversionMode
+     *            conversion mode
+     * @param column
+     *            the column (if any), used to improve the error message if
+     *            conversion fails
+     * @return the JSON value
+     */
+    public ValueJson convertToJson(TypeInfo targetType, int conversionMode, Object column) {
         ValueJson v;
         switch (getValueType()) {
         case JSON:
@@ -2553,7 +2574,8 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
                     System.arraycopy(values, 0, newValues, 0, i);
                     newValues[i] = v2;
                     while (++i < length) {
-                        newValues[i] = values[i].convertTo(componentType, provider, conversionMode, column);
+                        newValues[i] = values[i].convertTo(iter.next().getValue(), provider, conversionMode,
+                                column);
                     }
                     v = ValueRow.get(targetType, newValues);
                     break loop;
@@ -2728,16 +2750,14 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
 
     private static byte convertToByte(long x, Object column) {
         if (x > Byte.MAX_VALUE || x < Byte.MIN_VALUE) {
-            throw DbException.get(
-                    ErrorCode.NUMERIC_VALUE_OUT_OF_RANGE_2, Long.toString(x), getColumnName(column));
+            throw getOutOfRangeException(Long.toString(x), column);
         }
         return (byte) x;
     }
 
     private static short convertToShort(long x, Object column) {
         if (x > Short.MAX_VALUE || x < Short.MIN_VALUE) {
-            throw DbException.get(
-                    ErrorCode.NUMERIC_VALUE_OUT_OF_RANGE_2, Long.toString(x), getColumnName(column));
+            throw getOutOfRangeException(Long.toString(x), column);
         }
         return (short) x;
     }
@@ -2751,8 +2771,7 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
      */
     public static int convertToInt(long x, Object column) {
         if (x > Integer.MAX_VALUE || x < Integer.MIN_VALUE) {
-            throw DbException.get(
-                    ErrorCode.NUMERIC_VALUE_OUT_OF_RANGE_2, Long.toString(x), getColumnName(column));
+            throw getOutOfRangeException(Long.toString(x), column);
         }
         return (int) x;
     }
@@ -2761,23 +2780,29 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
         if (x > Long.MAX_VALUE || x < Long.MIN_VALUE) {
             // TODO document that +Infinity, -Infinity throw an exception and
             // NaN returns 0
-            throw DbException.get(
-                    ErrorCode.NUMERIC_VALUE_OUT_OF_RANGE_2, Double.toString(x), getColumnName(column));
+            throw getOutOfRangeException(Double.toString(x), column);
         }
         return Math.round(x);
     }
 
-    private static long convertToLong(BigDecimal x, Object column) {
-        if (x.compareTo(MAX_LONG_DECIMAL) > 0 ||
-                x.compareTo(MIN_LONG_DECIMAL) < 0) {
-            throw DbException.get(
-                    ErrorCode.NUMERIC_VALUE_OUT_OF_RANGE_2, x.toString(), getColumnName(column));
+    /**
+     * Convert to long, throwing exception if out of range.
+     *
+     * @param x long value.
+     * @param column Column info.
+     * @return x
+     */
+    public static long convertToLong(BigDecimal x, Object column) {
+        if (x.compareTo(MAX_LONG_DECIMAL) > 0 || x.compareTo(MIN_LONG_DECIMAL) < 0) {
+            throw getOutOfRangeException(x.toString(), column);
         }
         return x.setScale(0, RoundingMode.HALF_UP).longValue();
     }
 
-    private static String getColumnName(Object column) {
-        return column == null ? "" : column.toString();
+    private static DbException getOutOfRangeException(String string, Object column) {
+        return column != null
+                ? DbException.get(ErrorCode.NUMERIC_VALUE_OUT_OF_RANGE_2, string, column.toString())
+                : DbException.get(ErrorCode.NUMERIC_VALUE_OUT_OF_RANGE_1, string);
     }
 
     @Override
@@ -2826,7 +2851,7 @@ public abstract class Value extends VersionedValue<Value> implements HasSQL, Typ
      * @see #isFalse()
      */
     public final boolean isTrue() {
-        return this != ValueNull.INSTANCE ? getBoolean() : false;
+        return this != ValueNull.INSTANCE && getBoolean();
     }
 
     /**

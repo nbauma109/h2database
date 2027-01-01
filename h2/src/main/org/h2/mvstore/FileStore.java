@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -7,6 +7,9 @@ package org.h2.mvstore;
 
 import org.h2.engine.Constants;
 import static org.h2.mvstore.MVStore.INITIAL_VERSION;
+
+import org.h2.mvstore.MVMap.Decision;
+import org.h2.mvstore.MVMap.DecisionMaker;
 import org.h2.mvstore.cache.CacheLongKeyLIRS;
 import org.h2.mvstore.type.StringDataType;
 import org.h2.util.MathUtils;
@@ -31,11 +34,13 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -80,12 +85,14 @@ public abstract class FileStore<C extends Chunk<C>>
      */
     static final int BLOCK_SIZE = 4 * 1024;
 
+    static final int HEADER_SIZE = 2 * BLOCK_SIZE;
+
     private static final int FORMAT_WRITE_MIN = 3;
     private static final int FORMAT_WRITE_MAX = 3;
     private static final int FORMAT_READ_MIN = 3;
     private static final int FORMAT_READ_MAX = 3;
 
-    MVStore mvStore;
+    protected MVStore mvStore;
     private boolean closed;
 
     /**
@@ -169,6 +176,21 @@ public abstract class FileStore<C extends Chunk<C>>
      */
     protected volatile C lastChunk;
 
+    /**
+     * Chunks that was recently allocated and saved, but their metadata is not
+     * present in layout map yet. This can't happen before chunk is allocated,
+     * but preferably should be done right before next chunk is created.
+     * It has to be thread-safe, because producer and consumer are using different
+     * locks ({@link #saveChunkLock} and {@link #serializationLock} respectively).
+     */
+    private final Queue<C> recentlySaved = new LinkedBlockingQueue<>();
+
+    /**
+     * Identifier of the last created chunk.
+     * It is different from {@link #lastChunk}.id, because process is pipelined -
+     * chunk creation / serialization and space allocation / save are handled
+     * by two dedicated threads, therefore more than one chunk might be in that pipeline.
+     */
     private int lastChunkId;   // protected by serializationLock
 
     protected final ReentrantLock saveChunkLock = new ReentrantLock(true);
@@ -176,7 +198,7 @@ public abstract class FileStore<C extends Chunk<C>>
     /**
      * The map of chunks.
      */
-    final ConcurrentHashMap<Integer, C> chunks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Integer, C> chunks = new ConcurrentHashMap<>();
 
     protected final HashMap<String, Object> storeHeader = new HashMap<>();
 
@@ -189,7 +211,7 @@ public abstract class FileStore<C extends Chunk<C>>
     private final Queue<WriteBuffer> writeBufferPool = new ArrayBlockingQueue<>(PIPE_LENGTH + 1);
 
     /**
-     * The layout map. Contains chunk's metadata and root locations for all maps.
+     * The layout map. Contains metadata for all chunks and root locations for all maps.
      * This is relatively fast changing part of metadata
      */
     private MVMap<String, String> layout;
@@ -238,10 +260,10 @@ public abstract class FileStore<C extends Chunk<C>>
         cc2.maxMemory = 1024L * 1024L;
         chunksToC = new CacheLongKeyLIRS<>(cc2);
 
-        int maxPageSize = Integer.MAX_VALUE;
+        int maxPageSize = DataUtils.getConfigParam(config, "pageSplitSize",
+                                                    cache == null ? Integer.MAX_VALUE : Constants.DEFAULT_PAGE_SIZE);
         // Make sure pages will fit into cache
         if (cache != null) {
-            maxPageSize = 16 * 1024;
             int maxCacheableSize = (int) (cache.getMaxItemSize() >> 4);
             if (maxPageSize > maxCacheableSize) {
                 maxPageSize = maxCacheableSize;
@@ -274,12 +296,28 @@ public abstract class FileStore<C extends Chunk<C>>
         if (allowedCompactionTime > 0) {
             compactStore(allowedCompactionTime);
         }
+
+        serializationLock.lock();
+        try {
+            // if there are no outstanding changes in data maps,
+            // but some recently saved chunk(s), apart from the latest one,
+            // are not reflected in layout map yet,
+            // we need to force new chunk creation by modifying layout map here
+            saveRecentChunksInLayout(mvStore.getCurrentVersion());
+        } finally {
+            serializationLock.unlock();
+        }
+
+        mvStore.commit();
+        assert verifyOrphanedChunksAbsence();
         writeCleanShutdown();
         clearCaches();
     }
 
     public void close() {
-        layout.close();
+        if (layout != null) {
+            layout.close();
+        }
         closed = true;
         chunks.clear();
     }
@@ -364,8 +402,9 @@ public abstract class FileStore<C extends Chunk<C>>
     }
 
     /**
-     * How long to retain old, persisted chunks, in milliseconds. Chunks that
-     * are older may be overwritten once they contain no live data.
+     * How long to retain old, persisted chunks, in milliseconds. A chunk that
+     * contains no live data may be overwritten once it has been unused for
+     * this time.
      * <p>
      * The default value is 45000 (45 seconds) when using the default file
      * store. It is assumed that a file system and hard disk will flush all
@@ -386,6 +425,18 @@ public abstract class FileStore<C extends Chunk<C>>
      */
     public final void setRetentionTime(int ms) {
         retentionTime = ms;
+    }
+
+    /**
+     * Stop retaining unused chunks and drop them. The chunks written since
+     * they became unused are synced first, as their space can be reused now.
+     */
+    final void stopRetainingUnusedChunks() {
+        setRetentionTime(0);
+        if (!deadChunks.isEmpty()) {
+            sync();
+            dropUnusedChunks();
+        }
     }
 
     /**
@@ -423,7 +474,7 @@ public abstract class FileStore<C extends Chunk<C>>
                 stopBackgroundThread(millis >= 0);
                 // start the background thread if needed
                 if (millis > 0 && mvStore.isOpen()) {
-                    int sleep = Math.max(1, millis / 10);
+                    int sleep = Math.max(10, millis / 3);
                     BackgroundWriterThread t = new BackgroundWriterThread(this, sleep, toString());
                     if (backgroundWriterThread.compareAndSet(null, t)) {
                         t.start();
@@ -459,7 +510,7 @@ public abstract class FileStore<C extends Chunk<C>>
             MVMap<String, String> oldLayoutMap = getLayoutMap(version);
             for (C chunk : getChunksFromLayoutMap(oldLayoutMap)) {
                 String chunkKey = Chunk.getMetaKey(chunk.id);
-                // if current layout map does not have it - verify it's existence
+                // if current layout map does not have it - verify its existence
                 if (!layout.containsKey(chunkKey) && !isValidChunk(chunk)) {
                     return false;
                 }
@@ -490,6 +541,7 @@ public abstract class FileStore<C extends Chunk<C>>
                 saveChunkLock.lock();
                 try {
                     deadChunks.clear();
+                    recentlySaved.clear();
                     setLastChunk(keep);
                     adjustStoreToLastChunk();
                 } finally {
@@ -601,9 +653,9 @@ public abstract class FileStore<C extends Chunk<C>>
         }
 
         // remove roots of non-existent maps (leftover after unfinished map removal)
-        for (Iterator<String> it = layout.keyIterator(DataUtils.META_ROOT); it.hasNext();) {
+        for (Iterator<String> it = layout.keyIterator(DataUtils.LAYOUT_ROOT); it.hasNext();) {
             String key = it.next();
-            if (!key.startsWith(DataUtils.META_ROOT)) {
+            if (!key.startsWith(DataUtils.LAYOUT_ROOT)) {
                 break;
             }
             String mapIdStr = key.substring(key.lastIndexOf('.') + 1);
@@ -622,10 +674,11 @@ public abstract class FileStore<C extends Chunk<C>>
     }
 
     protected final boolean isIdle() {
-        return autoCompactLastFileOpCount == getWriteCount() + getReadCount();
+        return autoCompactLastFileOpCount >= getWriteCount() + getReadCount();
     }
 
     protected final void setLastChunk(C last) {
+        assert serializationLock.isHeldByCurrentThread();
         lastChunk = last;
         chunks.clear();
         lastChunkId = 0;
@@ -643,13 +696,18 @@ public abstract class FileStore<C extends Chunk<C>>
     }
 
     public final void dropUnusedChunks() {
+        assert mvStore.isLockedByCurrentThread();
         if (!deadChunks.isEmpty()) {
             long oldestVersionToKeep = mvStore.getOldestVersionToKeep();
             long time = getTimeSinceCreation();
             List<C> toBeFreed = new ArrayList<>();
             C chunk;
             while ((chunk = deadChunks.poll()) != null &&
-                    (isSeasonedChunk(chunk, time) && canOverwriteChunk(chunk, oldestVersionToKeep) ||
+                    // if chunk is not allocated yet, let's postpone the whole reclamation process,
+                    // until it is allocated and can be safely dropped
+                    (chunk.isAllocated() &&
+                    isUnusedForRetentionTime(chunk, time) &&
+                    canOverwriteChunk(chunk, oldestVersionToKeep) ||
                             // if chunk is not ready yet, put it back and exit
                             // since this deque is unbounded, offerFirst() always return true
                             !deadChunks.offerFirst(chunk))) {
@@ -667,9 +725,7 @@ public abstract class FileStore<C extends Chunk<C>>
                     if (layout.remove(Chunk.getMetaKey(chunk.id)) != null) {
                         mvStore.markMetaChanged();
                     }
-                    if (chunk.isAllocated()) {
-                        toBeFreed.add(chunk);
-                    }
+                    toBeFreed.add(chunk);
                 }
             }
             if (!toBeFreed.isEmpty()) {
@@ -692,8 +748,19 @@ public abstract class FileStore<C extends Chunk<C>>
         return retentionTime < 0 || chunk.time + retentionTime <= time;
     }
 
+    /**
+     * The chunks written since this chunk became unused have to be on disk
+     * before its space is overwritten, so the retention time counts from that moment.
+     */
+    private boolean isUnusedForRetentionTime(C chunk, long time) {
+        int retentionTime = getRetentionTime();
+        return retentionTime < 0 || chunk.unused + retentionTime <= time;
+    }
+
     private boolean isRewritable(C chunk, long time) {
-        return chunk.isRewritable() && isSeasonedChunk(chunk, time);
+        return chunk.isRewritable() && isSeasonedChunk(chunk, time)
+                // to prevent last saved chunk from being re-written as it may cause "endless" re-write loop
+                && chunk.version < getMvStore().getCurrentVersion() - 1;
     }
 
     /**
@@ -805,6 +872,7 @@ public abstract class FileStore<C extends Chunk<C>>
         if (!isReadOnly()) {
             saveChunkLock.lock();
             try {
+                shrinkStoreIfPossible(0);
                 writeCleanShutdownMark();
                 sync();
                 assert validateFileLength("on close");
@@ -815,28 +883,32 @@ public abstract class FileStore<C extends Chunk<C>>
     }
 
     /**
-     * Store chunk's serialized metadata as an entry in a layout map.
+     * Updates chunk's serialized metadata within corresponding entry in a layout map.
      * Key for this entry would be "chunk.&lt;id&gt;"
      *
-     * @param chunk to save
+     * @param chunk to save metadata for
      */
-    public void saveChunkMetadataChanges(C chunk) {
+    protected final void saveChunkMetadataChanges(C chunk) {
         assert serializationLock.isHeldByCurrentThread();
-        // chunk's location has to be determined before
-        // it's metadata can be is serialized
-        while (!chunk.isAllocated()) {
-            saveChunkLock.lock();
-            try {
-                if (chunk.isAllocated()) {
-                    break;
-                }
-            } finally {
-                saveChunkLock.unlock();
-            }
-            // just let chunks saving thread to deal with it
-            Thread.yield();
+        int chunkId = chunk.id;
+        layout.operate(Chunk.getMetaKey(chunkId), chunk.asString(), new LayoutDecisionMaker(chunkId));
+    }
+
+    /**
+     * Discard the metadata of a chunk which holds no live data and whose space is
+     * already occupied by some other chunk. Such an entry can only be a leftover of
+     * an incompletely persisted chunk removal. It references no reachable page, so
+     * dropping it loses no data.
+     *
+     * @param chunk the chunk to forget about
+     */
+    protected final void dropDeadChunk(C chunk) {
+        assert !chunk.isLive() : chunk;
+        chunks.remove(chunk.id);
+        cleanToCCache(chunk);
+        if (!isReadOnly() && layout.remove(Chunk.getMetaKey(chunk.id)) != null) {
+            mvStore.markMetaChanged();
         }
-        layout.put(Chunk.getMetaKey(chunk.id), chunk.asString());
     }
 
     /**
@@ -907,23 +979,29 @@ public abstract class FileStore<C extends Chunk<C>>
 
 
     public MVMap<String, String> start() {
-        if (size() == 0) {
-            initializeCommonHeaderAttributes(mvStore.getTimeAbsolute());
-            initializeStoreHeader(mvStore.getTimeAbsolute());
-        } else {
-            saveChunkLock.lock();
-            try {
-                readStoreHeader(recoveryMode);
-            } finally {
-                saveChunkLock.unlock();
+        // locking is not strictly necessary here in startup flow, just to make assertions happy
+        serializationLock.lock();
+        try {
+            if (size() == 0) {
+                initializeCommonHeaderAttributes(mvStore.getTimeAbsolute());
+                initializeStoreHeader(mvStore.getTimeAbsolute());
+            } else {
+                saveChunkLock.lock();
+                try {
+                    readStoreHeader(recoveryMode);
+                } finally {
+                    saveChunkLock.unlock();
+                }
             }
+            lastCommitTime = getTimeSinceCreation();
+            mvStore.resetLastMapId(lastMapId());
+            mvStore.setCurrentVersion(lastChunkVersion());
+            MVMap<String, String> metaMap = mvStore.openMetaMap();
+            scrubLayoutMap(metaMap);
+            return metaMap;
+        } finally {
+            serializationLock.unlock();
         }
-        lastCommitTime = getTimeSinceCreation();
-        mvStore.resetLastMapId(lastMapId());
-        mvStore.setCurrentVersion(lastChunkVersion());
-        MVMap<String, String> metaMap = mvStore.openMetaMap();
-        scrubLayoutMap(metaMap);
-        return metaMap;
     }
 
     protected abstract void initializeStoreHeader(long time);
@@ -1015,6 +1093,12 @@ public abstract class FileStore<C extends Chunk<C>>
                             // used here as is, re-point our chunk to original
                             // location instead.
                             c.block = test.block;
+                            // another case might be that chunk metadata saved in the layout map is incomplete,
+                            // if it was saved before the chunk space was allocated and chunk was fully written,
+                            // so we need to copy missing static metadata from the original chunk header
+                            c.len = test.len;
+                            c.mapId = test.mapId;
+                            c.layoutRootPos = test.layoutRootPos;
                         } else if (c.isLive() && (afterFullScan || readChunkHeaderAndFooter(c.block, c.id) == null)) {
                             // chunk reference is invalid
                             // this "last chunk" candidate is not suitable
@@ -1022,7 +1106,9 @@ public abstract class FileStore<C extends Chunk<C>>
                             break;
                         }
                     }
-                    if (!c.isLive()) {
+                    if (!c.isLive() && validChunksById.get(c.id) == null &&
+                            (afterFullScan || readChunkHeaderAndFooter(c.block, c.id) == null)) {
+                        // chunk reference is invalid but chunk is not live anymore:
                         // we can just remove entry from meta, referencing to this chunk,
                         // but store maybe R/O, and it's not properly started yet,
                         // so lets make this chunk "dead" and taking no space,
@@ -1080,14 +1166,20 @@ public abstract class FileStore<C extends Chunk<C>>
     }
 
     private Iterable<C> getChunksFromLayoutMap(MVMap<String, String> layoutMap) {
+        // It is "chicken and egg" problem on store opening - in order to figure out existing chunks
+        // we need to read layout map and for that we need metadata about chunks map's pages resides in.
+        // StackOverflowException is always looming here, and good solution is due.
+        // For now, we just reverse iterator so latest chunks will come first (mostly).
         return () -> new Iterator<C>() {
-            private final Cursor<String, String> cursor = layoutMap.cursor(DataUtils.META_CHUNK);
+            private final Cursor<String, String> cursor =
+                    layoutMap.cursor(DataUtils.LAYOUT_CHUNK + Character.MAX_VALUE, // upper boundary of chunks metadata
+                                                    null, true);
             private C nextChunk;
 
             @Override
             public boolean hasNext() {
                 if(nextChunk == null && cursor.hasNext()) {
-                    if (cursor.next().startsWith(DataUtils.META_CHUNK)) {
+                    if (cursor.next().startsWith(DataUtils.LAYOUT_CHUNK)) {
                         nextChunk = createChunk(cursor.getValue());
                         // might be there already, due to layout traversal
                         // see readPage() ... getChunkIfFound(),
@@ -1341,6 +1433,11 @@ public abstract class FileStore<C extends Chunk<C>>
      */
     protected abstract void markUsed(long pos, int length);
 
+    /**
+     * Backup the store content to the given output stream.
+     * @param out the output stream
+     * @throws IOException on I/O exception
+     */
     public abstract void backup(ZipOutputStream out) throws IOException;
 
     protected final ConcurrentMap<Integer, C> getChunks() {
@@ -1355,7 +1452,8 @@ public abstract class FileStore<C extends Chunk<C>>
         return true;
     }
 
-    public void setReuseSpace(boolean reuseSpace) {
+    public boolean setReuseSpace(boolean reuseSpace) {
+        return isSpaceReused();
     }
 
     protected final void store() {
@@ -1367,52 +1465,46 @@ public abstract class FileStore<C extends Chunk<C>>
         }
     }
 
-    private int serializationExecutorHWM;
-
-
     final void storeIt(ArrayList<Page<?,?>> changed, long version, boolean syncWrite) throws ExecutionException {
         lastCommitTime = getTimeSinceCreation();
-        serializationExecutorHWM = submitOrRun(serializationExecutor,
-                () -> serializeAndStore(syncWrite, changed, lastCommitTime, version),
-                syncWrite, PIPE_LENGTH, serializationExecutorHWM);
+        mvStore.onVersionChange(version);
+        // register version usage to prevent store from letting this version go until we finish serializing the chunk.
+        // Otherwise, some already closed map, might be removed prematurely.
+        // If this map is still referenced by some undo log, and undo log contains a page to be saved within
+        // this newly created chunk, map existence is vital for serialization to succeed.
+        MVStore.TxCounter txCounter = mvStore.registerVersionUsage();
+        submitOrRun(serializationExecutor,
+                () -> serializeAndStore(syncWrite, changed, lastCommitTime, txCounter),
+                syncWrite, PIPE_LENGTH);
     }
 
-    private static int submitOrRun(ThreadPoolExecutor executor, Runnable action,
-                                    boolean syncRun, int threshold, int hwm) throws ExecutionException {
+    public static void submitOrRun(ThreadPoolExecutor executor, Runnable action,
+                                    boolean syncRun, int threshold) throws ExecutionException {
         if (executor != null) {
             try {
                 Future<?> future = executor.submit(action);
-                int size = executor.getQueue().size();
-                if (size > hwm) {
-                    hwm = size;
-//                    System.err.println(executor + " HWM: " + hwm);
-                }
-                if (syncRun || size > threshold) {
+                if (syncRun || executor.getQueue().size() > threshold) {
                     try {
                         future.get();
                     } catch (InterruptedException ignore) {/**/}
                 }
-                return hwm;
+                return;
             } catch (RejectedExecutionException ex) {
-                assert executor.isShutdown();
                 Utils.shutdownExecutor(executor);
             }
         }
         action.run();
-        return hwm;
     }
 
 
-    private int bufferSaveExecutorHWM;
-
-    private void serializeAndStore(boolean syncRun, ArrayList<Page<?,?>> changed, long time, long version) {
+    private void serializeAndStore(boolean syncRun, ArrayList<Page<?,?>> changed, long time,
+            MVStore.TxCounter txCounter) {
         serializationLock.lock();
         try {
-            C lastChunk = null;
             int chunkId = lastChunkId;
             if (chunkId != 0) {
                 chunkId &= Chunk.MAX_ID;
-                lastChunk = chunks.get(chunkId);
+                C lastChunk = chunks.get(chunkId);
                 assert lastChunk != null : lastChunkId + " ("+chunkId+") " + chunks;
                 // never go backward in time
                 time = Math.max(lastChunk.time, time);
@@ -1420,31 +1512,42 @@ public abstract class FileStore<C extends Chunk<C>>
             C c;
             WriteBuffer buff;
             try {
-                c = createChunk(time, version);
-                buff = getWriteBuffer();
-                serializeToBuffer(buff, changed, c, lastChunk);
+                c = createChunk(time, txCounter.version);
                 chunks.put(c.id, c);
+                buff = getWriteBuffer();
+                serializeToBuffer(buff, changed, c);
+                // now we can let this version go, since chunk serialization is done
+                mvStore.deregisterVersionUsage(txCounter);
             } catch (Throwable t) {
                 lastChunkId = chunkId;
                 throw t;
             }
 
-            bufferSaveExecutorHWM = submitOrRun(bufferSaveExecutor, () -> storeBuffer(c, buff),
-                    syncRun, 5, bufferSaveExecutorHWM);
+            if (c.isLive()) {
+                submitOrRun(bufferSaveExecutor, () -> storeBuffer(c, buff), syncRun, 5);
 
-            for (Page<?, ?> p : changed) {
-                p.releaseSavedPages();
+                for (Page<?, ?> p : changed) {
+                    p.releaseSavedPages();
+                }
+            } else {
+                // If there were no updates, chunk is empty, and we don't need to store it.
+                // Even more, it would refer to the layout map root page within the previous chunk,
+                // and this will cause ChunkNotFoundException on reopen,
+                // if store was closed right after that operation. We just skip it instead.
+                chunks.remove(c.id);
+                lastChunkId = chunkId;
+                releaseWriteBuffer(buff);
             }
         } catch (MVStoreException e) {
             mvStore.panic(e);
         } catch (Throwable e) {
-            mvStore.panic(DataUtils.newMVStoreException(DataUtils.ERROR_INTERNAL, "{0}", e.toString(), e));
+            mvStore.panic(e);
         } finally {
             serializationLock.unlock();
         }
     }
 
-    private void serializeToBuffer(WriteBuffer buff, ArrayList<Page<?, ?>> changed, C c, C previousChunk) {
+    private void serializeToBuffer(WriteBuffer buff, ArrayList<Page<?, ?>> changed, C c) {
         // need to patch the header later
         int headerLength = c.estimateHeaderSize();
         buff.position(headerLength);
@@ -1465,23 +1568,22 @@ public abstract class FileStore<C extends Chunk<C>>
 
         acceptChunkOccupancyChanges(c.time, version);
 
-        if (previousChunk != null) {
-            // the metadata of the last chunk was not stored in the layout map yet,
-            // just was embedded into the chunk itself, and this need to be done now
-            // (it's better not to update right after storing, because that
-            // would modify the meta map again)
-            if (!layout.containsKey(Chunk.getMetaKey(previousChunk.id))) {
-                saveChunkMetadataChanges(previousChunk);
-            }
-        }
+        // Complete metadata of some recent chunks has not been saved in the layout map yet,
+        // but was just embedded into the chunk itself.
+        // This need to be done now, while the serialization lock is held.
+        saveRecentChunksInLayout(version);
+
+        // even though we do not have a complete set of metadata for this chunk yet,
+        // we save it in the layout map, just to signify this chunk existence
+        // for the recovery procedure, in case of a failure soon after this point
+        saveChunkMetadataChanges(c);
+        // missing metadata pieces will be populated in layout map after the chunk
+        // is fully written to the store
+        // and then persisted later, within the next written chunk
 
         RootReference<String,String> layoutRootReference = layout.setWriteVersion(version);
         assert layoutRootReference != null;
         assert layoutRootReference.version == version : layoutRootReference.version + " != " + version;
-
-        acceptChunkOccupancyChanges(c.time, version);
-
-        mvStore.onVersionChange(version);
 
         Page<String,String> layoutRoot = layoutRootReference.root;
         layoutRoot.writeUnsavedRecursive(pageSerializationManager);
@@ -1504,16 +1606,28 @@ public abstract class FileStore<C extends Chunk<C>>
         c.buffer = buff.getBuffer();
     }
 
+    private void saveRecentChunksInLayout(long currentVersion) {
+        assert serializationLock.isHeldByCurrentThread();
+        C recentlySavedChunk;
+        while((recentlySavedChunk = recentlySaved.poll()) != null) {
+            // if it's not a leftover after store rollback
+            if (recentlySavedChunk.version < currentVersion) {
+                saveChunkMetadataChanges(recentlySavedChunk);
+            }
+        }
+    }
+
     private void storeBuffer(C c, WriteBuffer buff) {
         saveChunkLock.lock();
         try {
-            if (closed) {
+            if (closed || mvStore.getPanicException() != null) {
                 throw DataUtils.newMVStoreException(DataUtils.ERROR_WRITING_FAILED, "This fileStore is closed");
             }
 
             int headerLength = (int)c.next;
 
             allocateChunkSpace(c, buff);
+            recentlySaved.offer(c);
 
             buff.position(0);
             c.writeChunkHeader(buff, headerLength);
@@ -1522,11 +1636,10 @@ public abstract class FileStore<C extends Chunk<C>>
             buff.position(0);
 
             writeChunk(c, buff);
-            lastChunk = c;
         } catch (MVStoreException e) {
             mvStore.panic(e);
         } catch (Throwable e) {
-            mvStore.panic(DataUtils.newMVStoreException(DataUtils.ERROR_INTERNAL, "{0}", e.toString(), e));
+            mvStore.panic(e);
         } finally {
             saveChunkLock.unlock();
             c.buffer = null;
@@ -1544,6 +1657,7 @@ public abstract class FileStore<C extends Chunk<C>>
         assert serializationLock.isHeldByCurrentThread();
         if (hasPersistentData()) {
             Set<C> modifiedChunks = new HashSet<>();
+            List<RemovedPageInfo> unallocatedChunksRPI = new ArrayList<>();
             while (true) {
                 RemovedPageInfo rpi;
                 while ((rpi = removedPages.peek()) != null && rpi.version < version) {
@@ -1554,14 +1668,19 @@ public abstract class FileStore<C extends Chunk<C>>
                     C chunk = chunks.get(chunkId);
                     assert !mvStore.isOpen() || chunk != null : chunkId;
                     if (chunk != null) {
-                        modifiedChunks.add(chunk);
-                        if (chunk.accountForRemovedPage(rpi.getPageNo(), rpi.getPageLength(),
-                                rpi.isPinned(), time, rpi.version)) {
-                            registerDeadChunk(chunk);
+                        if (chunk.isAllocated()) {
+                            modifiedChunks.add(chunk);
+                            if (chunk.accountForRemovedPage(rpi.getPageNo(), rpi.getPageLength(),
+                                    rpi.isPinned(), time, rpi.version)) {
+                                registerDeadChunk(chunk);
+                            }
+                        } else {
+                            unallocatedChunksRPI.add(rpi);
                         }
                     }
                 }
                 if (modifiedChunks.isEmpty()) {
+                    unallocatedChunksRPI.forEach(removedPages::offer);
                     return;
                 }
                 for (C chunk : modifiedChunks) {
@@ -1741,7 +1860,7 @@ public abstract class FileStore<C extends Chunk<C>>
     @SuppressWarnings("ThreadJoinLoop")
     private void stopBackgroundThread(boolean waitForIt) {
         // Loop here is not strictly necessary, except for case of a spurious failure,
-        // which should not happen with non-weak flavour of CAS operation,
+        // which should not happen with non-weak flavor of CAS operation,
         // but I've seen it, so just to be safe...
         BackgroundWriterThread t;
         while ((t = backgroundWriterThread.get()) != null) {
@@ -1827,7 +1946,7 @@ public abstract class FileStore<C extends Chunk<C>>
      */
     void writeInBackground() {
         try {
-            if (mvStore.isOpen() && !isReadOnly()) {
+            if (mvStore.isOpen() && mvStore.getPanicException() == null && !isReadOnly()) {
                 // could also commit when there are many unsaved pages,
                 // but according to a test it doesn't really help
                 long time = getTimeSinceCreation();
@@ -1835,13 +1954,14 @@ public abstract class FileStore<C extends Chunk<C>>
                     mvStore.tryCommit();
                 }
                 doHousekeeping(mvStore);
-                autoCompactLastFileOpCount = getWriteCount() + getReadCount();
+                // less than 10 I/O operations will still count as "idle"
+                autoCompactLastFileOpCount = getWriteCount() + getReadCount() + 10;
             }
         } catch (InterruptedException ignore) {
+        } catch (MVStoreException e) {
+            mvStore.panic(e);
         } catch (Throwable e) {
-            if (!mvStore.handleException(e)) {
-                throw e;
-            }
+            mvStore.panic(e);
         }
     }
 
@@ -1873,7 +1993,15 @@ public abstract class FileStore<C extends Chunk<C>>
         return set;
     }
 
-    public void executeFileStoreOperation(Runnable operation) {
+    /**
+     * Perform a file store operation in exclusive mode (under {@link serializationLock}).
+     * and no outstanding pipeline operations are in progress.
+     *
+     * @param operation to execute
+     * @return result of operation
+     * @param <T> type of the result
+     */
+    public <T> T executeFileStoreOperation(Callable<T> operation) {
         // because serializationExecutor is a single-threaded one and
         // all task submissions to it are done under storeLock,
         // it is guaranteed, that upon this dummy task completion
@@ -1885,7 +2013,9 @@ public abstract class FileStore<C extends Chunk<C>>
             // are done under serializationLock, and upon this dummy task completion
             // it will be no pending / in-progress task here
             Utils.flushExecutor(bufferSaveExecutor);
-            operation.run();
+            return operation.call();
+        } catch (Exception ex) {
+            throw new RuntimeException(ex);
         } finally {
             serializationLock.unlock();
         }
@@ -1903,28 +2033,31 @@ public abstract class FileStore<C extends Chunk<C>>
         int rewrittenPageCount = 0;
         for (int chunkId : set) {
             C chunk = chunks.get(chunkId);
-            long[] toc = getToC(chunk);
-            if (toc != null) {
-                for (int pageNo = 0; (pageNo = chunk.occupancy.nextClearBit(pageNo)) < chunk.pageCount; ++pageNo) {
-                    long tocElement = toc[pageNo];
-                    int mapId = DataUtils.getPageMapId(tocElement);
-                    MVMap<String, String> metaMap = mvStore.getMetaMap();
-                    MVMap<?, ?> map = mapId == layout.getId() ? layout
-                            : mapId == metaMap.getId() ? metaMap : mvStore.getMap(mapId);
-                    if (map != null && !map.isClosed()) {
-                        assert !map.isSingleWriter();
-                        if (secondPass || DataUtils.isLeafPosition(tocElement)) {
-                            long pagePos = DataUtils.composePagePos(chunkId, tocElement);
-                            serializationLock.unlock();
-                            try {
-                                if (map.rewritePage(pagePos)) {
-                                    ++rewrittenPageCount;
-                                    if (mapId == metaMap.getId()) {
-                                        mvStore.markMetaChanged();
+            // there is a chance for a chunk to be dropped after set of chunks to be rewritten has been determined
+            if (chunk != null) {
+                long[] toc = getToC(chunk);
+                if (toc != null) {
+                    for (int pageNo = 0; (pageNo = chunk.occupancy.nextClearBit(pageNo)) < chunk.pageCount; ++pageNo) {
+                        long tocElement = toc[pageNo];
+                        int mapId = DataUtils.getPageMapId(tocElement);
+                        MVMap<String, String> metaMap = mvStore.getMetaMap();
+                        MVMap<?, ?> map = mapId == layout.getId() ? layout
+                                : mapId == metaMap.getId() ? metaMap : mvStore.getMap(mapId);
+                        if (map != null && !map.isClosed()) {
+                            assert !map.isSingleWriter();
+                            if (secondPass || DataUtils.isLeafPosition(tocElement)) {
+                                long pagePos = DataUtils.composePagePos(chunkId, tocElement);
+                                serializationLock.unlock();
+                                try {
+                                    if (map.rewritePage(pagePos)) {
+                                        ++rewrittenPageCount;
+                                        if (mapId == metaMap.getId()) {
+                                            mvStore.markMetaChanged();
+                                        }
                                     }
+                                } finally {
+                                    serializationLock.lock();
                                 }
-                            } finally {
-                                serializationLock.lock();
                             }
                         }
                     }
@@ -1952,39 +2085,23 @@ public abstract class FileStore<C extends Chunk<C>>
             if (page == null) {
                 C chunk = getChunk(pos);
                 int pageOffset = DataUtils.getPageOffset(pos);
-                while(true) {
-                    MVStoreException exception = null;
-                    ByteBuffer buff = chunk.buffer;
-                    boolean alreadySaved = buff == null;
-                    if (alreadySaved) {
-                        buff = chunk.readBufferForPage(this, pageOffset, pos);
-                    } else {
-//                        System.err.println("Using unsaved buffer " + chunk.id + "/" + pageOffset);
-                        buff = buff.duplicate();
-                        buff.position(pageOffset);
-                        buff = buff.slice();
-                    }
-                    try {
-                        page = Page.read(buff, pos, map);
-                    } catch (MVStoreException e) {
-                        exception = e;
-                    } catch (Exception e) {
-                        exception = DataUtils.newMVStoreException(DataUtils.ERROR_FILE_CORRUPT,
-                                "Unable to read the page at position 0x{0}, chunk {1}, offset 0x{3}",
-                                Long.toHexString(pos), chunk, Long.toHexString(pageOffset), e);
-                    }
-                    if (alreadySaved) {
-                        if (exception == null) {
-                            break;
-                        }
-                        throw exception;
-                    }
+                ByteBuffer buff = chunk.readBufferForPage(this, pageOffset, pos);
+                try {
+                    page = Page.read(buff, pos, map);
+                } catch (MVStoreException e) {
+                    throw e;
+                } catch (Exception e) {
+                    throw DataUtils.newMVStoreException(DataUtils.ERROR_FILE_CORRUPT,
+                            "Unable to read the page at position 0x{0}, chunk {1}, offset 0x{2}",
+                            Long.toHexString(pos), chunk, Long.toHexString(pageOffset), e);
                 }
                 cachePage(page);
             }
             return page;
         } catch (MVStoreException e) {
             if (recoveryMode) {
+                // report the page that is skipped
+                mvStore.handleException(e);
                 return map.createEmptyLeaf();
             }
             throw e;
@@ -2088,6 +2205,21 @@ public abstract class FileStore<C extends Chunk<C>>
     }
 
 
+    private boolean verifyOrphanedChunksAbsence() {
+        for (C chunk : chunks.values()) {
+            assert chunk == lastChunk || layout.containsKey(Chunk.getMetaKey(chunk.id)) : chunk;
+        }
+
+        for (String key : layout.keySet()) {
+            if (key.startsWith(DataUtils.LAYOUT_CHUNK)) {
+                int chunkId = DataUtils.parseHexInt(key.substring(DataUtils.LAYOUT_CHUNK.length()));
+                C chunk = chunks.get(chunkId);
+                assert chunk != null : "Layout map contains metadata for non-existent chunk " + chunkId +
+                        ": " + layout.get(key) + " " + layout;
+            }
+        }
+        return true;
+    }
 
     public final class PageSerializationManager
     {
@@ -2228,7 +2360,7 @@ public abstract class FileStore<C extends Chunk<C>>
         private final int sleep;
 
         BackgroundWriterThread(FileStore<?> store, int sleep, String fileStoreName) {
-            super("MVStore background writer " + fileStoreName);
+            super(Utils.H2_THREAD_GROUP, "MVStore background writer " + fileStoreName);
             this.store = store;
             this.sleep = sleep;
             setDaemon(true);
@@ -2247,6 +2379,27 @@ public abstract class FileStore<C extends Chunk<C>>
                 }
                 store.writeInBackground();
             }
+        }
+    }
+
+
+    private final class LayoutDecisionMaker extends DecisionMaker<String>
+    {
+        private final int chunkId;
+
+        public LayoutDecisionMaker(int chunkId) {
+            this.chunkId = chunkId;
+        }
+
+        @Override
+        public Decision decide(String existingValue, String providedValue) {
+            // New chunk metadata will be saved if it's an update (entry already there)
+            // or chunk is still registered in chunks table.
+            // Removal from chunks table happens before layout entry removal,
+            // so absence of layout entry but existence of chunks entry tells us
+            // that it's a new chunk (and should be inserted), as opposed to already dropped one.
+
+            return existingValue != null || chunks.containsKey(chunkId) ? Decision.PUT : Decision.ABORT;
         }
     }
 }

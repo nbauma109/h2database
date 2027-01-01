@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -44,6 +44,11 @@ public class Script extends Tool {
         new Script().runTool(args);
     }
 
+    /**
+     * Creates default instance
+     */
+    public Script() {}
+
     @Override
     public void runTool(String... args) throws SQLException {
         String url = null;
@@ -69,7 +74,8 @@ public class Script extends Tool {
                 for (; i < args.length; i++) {
                     String a = args[i];
                     String upper = StringUtils.toUpperEnglish(a);
-                    if ("SIMPLE".equals(upper) || upper.startsWith("NO") || "DROP".equals(upper)) {
+                    if ("SIMPLE".equals(upper) || "COLUMNS".equals(upper) || upper.startsWith("NO")
+                            || "DROP".equals(upper)) {
                         buff1.append(' ');
                         buff1.append(args[i]);
                     } else if ("BLOCKSIZE".equals(upper)) {

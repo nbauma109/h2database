@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -49,7 +49,7 @@ public final class SortOrder implements Comparator<Value[]> {
      */
     public static final int NULLS_LAST = 4;
 
-    private final SessionLocal session;
+    private SessionLocal session;
 
     /**
      * The column indexes of the order by expressions within the query.
@@ -65,6 +65,23 @@ public final class SortOrder implements Comparator<Value[]> {
      * The order list.
      */
     private final ArrayList<QueryOrderBy> orderList;
+
+    /**
+     * Construct a new sort order object with specified sort types.
+     *
+     * @param session the session
+     * @param sortTypes sort types of all columns
+     *
+     * @return a sort order
+     */
+    public static SortOrder ofSortTypes(SessionLocal session, int[] sortTypes) {
+        int length = sortTypes.length;
+        int[] queryColumnIndexes = new int[length];
+        for (int i = 0; i < length; i++) {
+            queryColumnIndexes[i] = i;
+        }
+        return new SortOrder(session, queryColumnIndexes, sortTypes, null);
+    }
 
     /**
      * Construct a new sort order object with default sort directions.
@@ -90,6 +107,16 @@ public final class SortOrder implements Comparator<Value[]> {
         this.queryColumnIndexes = queryColumnIndexes;
         this.sortTypes = sortType;
         this.orderList = orderList;
+    }
+
+    /**
+     * Updates the session used for value comparisons.
+     *
+     * @param session
+     *            the session
+     */
+    public void setSession(SessionLocal session) {
+        this.session = session;
     }
 
     /**
@@ -143,7 +170,23 @@ public final class SortOrder implements Comparator<Value[]> {
      */
     @Override
     public int compare(Value[] a, Value[] b) {
-        for (int i = 0, len = queryColumnIndexes.length; i < len; i++) {
+        return compareImpl(a, b, queryColumnIndexes.length);
+    }
+
+    /**
+     * Compare two expression lists.
+     *
+     * @param a the first expression list
+     * @param b the second expression list
+     * @param count number of columns to compare
+     * @return the result of the comparison
+     */
+    public int compare(Value[] a, Value[] b, int count) {
+        return compareImpl(a, b, count);
+    }
+
+    private int compareImpl(Value[] a, Value[] b, int count) {
+        for (int i = 0; i < count; i++) {
             int idx = queryColumnIndexes[i];
             int type = sortTypes[i];
             Value ao = a[idx];
@@ -210,7 +253,7 @@ public final class SortOrder implements Comparator<Value[]> {
      * Get the column for the given table filter, if the sort column is for this
      * filter.
      *
-     * @param index the column index (0, 1,..)
+     * @param index the column index (0, 1,...)
      * @param filter the table filter
      * @return the column, or null
      */
@@ -282,6 +325,10 @@ public final class SortOrder implements Comparator<Value[]> {
             sortTypes[i] = defaultNullOrdering.addExplicitNullOrdering(sortTypes[i]);
         }
         return sortTypes;
+    }
+
+    public static int inverse(int sortTypeWithNull) {
+        return sortTypeWithNull ^ (DESCENDING | NULLS_FIRST | NULLS_LAST);
     }
 
     /**

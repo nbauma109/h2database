@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -17,7 +17,7 @@ import org.h2.util.StringUtils;
  * A chunk of data, containing one or multiple pages.
  * <p>
  * Minimum chunk size is usually 4096 bytes, and it grows in those fixed increments (blocks).
- * Chunk's length and it's position in the underlying filestore
+ * Chunk length and its position in the underlying filestore
  * are multiples of that increment (block size),
  * therefore they both are measured in blocks, instead of bytes.
  * There are at most 67 million (2^26) chunks,
@@ -172,7 +172,7 @@ public abstract class Chunk<C extends Chunk<C>> {
     }
 
     Chunk(Map<String, String> map, boolean full) {
-        this(DataUtils.readHexInt(map, ATTR_CHUNK, 0));
+        this(DataUtils.readHexInt(map, ATTR_CHUNK, -1));
         block = DataUtils.readHexLong(map, ATTR_BLOCK, 0);
         len = DataUtils.readHexInt(map, ATTR_LEN, 0);
         version = DataUtils.readHexLong(map, ATTR_VERSION, id);
@@ -206,7 +206,7 @@ public abstract class Chunk<C extends Chunk<C>> {
 
     Chunk(int id) {
         this.id = id;
-        if (id <= 0) {
+        if (id < 0 || id > MAX_ID) {
             throw DataUtils.newMVStoreException(
                     DataUtils.ERROR_FILE_CORRUPT, "Invalid chunk id {0}", id);
         }
@@ -219,6 +219,7 @@ public abstract class Chunk<C extends Chunk<C>> {
      *
      * @param buff the source buffer
      * @return the chunk
+     * @throws MVStoreException if {@code buff} does not contain a chunk header
      */
     static String readChunkHeader(ByteBuffer buff) {
         int pos = buff.position();
@@ -232,7 +233,7 @@ public abstract class Chunk<C extends Chunk<C>> {
                 return s;
             }
         }
-        return null;
+        throw DataUtils.newMVStoreException(DataUtils.ERROR_FILE_CORRUPT, "Not a valid chunk header");
     }
 
     /**
@@ -406,6 +407,10 @@ public abstract class Chunk<C extends Chunk<C>> {
     }
 
     boolean isSaved() {
+        // buffer could be null after chunk was saved
+        // or upon chunk creation, but before content serialization is completed,
+        // and to eliminate later case we check if storage space was allocated
+        // which happens only after serialization
         return isAllocated() && buffer == null;
     }
 
@@ -417,10 +422,10 @@ public abstract class Chunk<C extends Chunk<C>> {
         return isSaved()
                 && isLive()
                 && pageCountLive < pageCount    // not fully occupied
-                && isEvacuatable();
+                && isEvacuable();
     }
 
-    private boolean isEvacuatable() {
+    private boolean isEvacuable() {
         return pinCount == 0;
     }
 
@@ -433,7 +438,7 @@ public abstract class Chunk<C extends Chunk<C>> {
      * @return ByteBuffer containing page data.
      */
     ByteBuffer readBufferForPage(FileStore<C> fileStore, int offset, long pos) {
-        assert isSaved() : this;
+        assert buffer != null || isAllocated() : this;  // chunk has been at least serialized
         while (true) {
             long originalBlock = block;
             try {
@@ -446,10 +451,12 @@ public abstract class Chunk<C extends Chunk<C>> {
                             "Negative position {0}; p={1}, c={2}", filePos, pos, toString());
                 }
 
+                ByteBuffer buff = buffer;
                 int length = DataUtils.getPageMaxLength(pos);
                 if (length == DataUtils.PAGE_LARGE) {
-                    // read the first bytes to figure out actual length
-                    length = readFully(fileStore, filePos, 128).getInt();
+                    // A pending page has not necessarily been written to the file yet.
+                    length = buff == null ? readFully(fileStore, filePos, 128).getInt()
+                            : buff.getInt(offset);
                     // pageNo is deliberately not included into length to preserve compatibility
                     // TODO: remove this adjustment when page on disk format is re-organized
                     length += 4;
@@ -460,7 +467,6 @@ public abstract class Chunk<C extends Chunk<C>> {
                             "Illegal page length {0} reading at {1}; max pos {2} ", length, filePos, maxPos);
                 }
 
-                ByteBuffer buff = buffer;
                 if (buff == null) {
                     buff = readFully(fileStore, filePos, length);
                 } else {
@@ -482,7 +488,7 @@ public abstract class Chunk<C extends Chunk<C>> {
     }
 
     long[] readToC(FileStore<C> fileStore) {
-        assert buffer != null || isAllocated() : this;
+        assert isAllocated() || buffer != null : this;  // chunk has been at least serialized
         assert tocPos > 0;
         long[] toc = new long[pageCount];
         while (true) {
@@ -547,11 +553,9 @@ public abstract class Chunk<C extends Chunk<C>> {
      *            removal is recorded, and retention period starts
      * @param version
      *            at which page was removed
-     * @return true if all of the pages, this chunk contains, were already
-     *         removed, and false otherwise
+     * @return true if all the pages, this chunk contains, were already removed, and false otherwise
      */
     boolean accountForRemovedPage(int pageNo, int pageLength, boolean pinned, long now, long version) {
-        assert buffer != null || isAllocated() : this;
         // legacy chunks do not have a table of content,
         // therefore pageNo is not valid, skip
         if (tocPos > 0) {

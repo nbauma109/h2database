@@ -1,4 +1,4 @@
--- Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+-- Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
 -- and the EPL 1.0 (https://h2database.com/html/license.html).
 -- Initial Developer: H2 Group
 --
@@ -483,6 +483,9 @@ SELECT ID FROM TEST WHERE ID != ALL (SELECT ID FROM TEST WHERE ID IN(1, 3));
 > --
 > 2
 > rows: 1
+
+SELECT COUNT(*) FROM TEST WHERE ID = ALL (SELECT V FROM TEST WHERE V < 0);
+>> 3
 
 SELECT (1, 3) > ANY (SELECT ID, V FROM TEST);
 >> TRUE
@@ -1167,7 +1170,7 @@ SELECT A, 1 AS X, B FROM TEST ORDER BY A, X, B DESC;
 > rows (ordered): 4
 
 EXPLAIN SELECT A, 1 AS X, B FROM TEST ORDER BY A, X, B DESC;
->> SELECT "A", 1 AS "X", "B" FROM "PUBLIC"."TEST" /* PUBLIC.TEST.tableScan */ ORDER BY 1, 2, 3 DESC
+>> SELECT "A", 1 AS "X", "B" FROM "PUBLIC"."TEST" /* PUBLIC.TEST_IDX */ ORDER BY 1, 2, 3 DESC /* index sorted: 1 of 3 columns */
 
 DROP TABLE TEST;
 > ok
@@ -1210,4 +1213,171 @@ where -1 is distinct from -1 or 2 is distinct from x0;
 > rows: 0
 
 drop table test;
+> ok
+
+SELECT X, FROM (VALUES 1) T(X);
+> exception SYNTAX_ERROR_2
+
+CREATE TABLE TEST(A INT, B INT, C INT);
+> ok
+
+INSERT INTO TEST SELECT 1, X, X FROM SYSTEM_RANGE(1, 10);
+> update count: 10
+
+CREATE INDEX I1 ON TEST(A, B);
+> ok
+
+CREATE INDEX I2 ON TEST(A, C);
+> ok
+
+EXPLAIN SELECT * FROM TEST WHERE A = 1 AND B = 1 ORDER BY A, B, C;
+>> SELECT "PUBLIC"."TEST"."A", "PUBLIC"."TEST"."B", "PUBLIC"."TEST"."C" FROM "PUBLIC"."TEST" /* PUBLIC.I1: A = 1 AND B = 1 */ WHERE ("A" = 1) AND ("B" = 1) ORDER BY 1, 2, 3 /* index sorted: 2 of 3 columns */
+
+DROP TABLE TEST;
+> ok
+
+CREATE TABLE TEST(A INT, B INT);
+> ok
+
+CREATE INDEX IA ON TEST(A);
+> ok
+
+INSERT INTO TEST VALUES (1, 2), (1, 1), (2, 3), (2, 3);
+> update count: 4
+
+EXPLAIN SELECT * FROM TEST ORDER BY A, B OFFSET 1 ROW FETCH NEXT 1 ROW WITH TIES;
+>> SELECT "PUBLIC"."TEST"."A", "PUBLIC"."TEST"."B" FROM "PUBLIC"."TEST" /* PUBLIC.IA */ ORDER BY 1, 2 OFFSET 1 ROW FETCH NEXT ROW WITH TIES /* index sorted: 1 of 2 columns */
+
+SELECT * FROM TEST ORDER BY A, B OFFSET 1 ROW FETCH NEXT 1 ROW WITH TIES;
+> A B
+> - -
+> 1 2
+> rows (ordered): 1
+
+SELECT * FROM TEST ORDER BY A, B OFFSET 2 ROWS FETCH NEXT 1 ROW WITH TIES;
+> A B
+> - -
+> 2 3
+> 2 3
+> rows (ordered): 2
+
+DROP TABLE TEST;
+> ok
+
+CREATE TABLE TEST(A INT);
+> ok
+
+CREATE INDEX TEST_A_IDX ON TEST(A);
+> ok
+
+INSERT INTO TEST VALUES 1, 2, 1, 2, 5;
+> update count: 5
+
+SELECT * FROM TEST WHERE A <= 2 ORDER BY A;
+> A
+> -
+> 1
+> 1
+> 2
+> 2
+> rows (ordered): 4
+
+SELECT * FROM TEST WHERE A >= 2 ORDER BY A DESC;
+> A
+> -
+> 5
+> 2
+> 2
+> rows (ordered): 3
+
+DROP TABLE TEST;
+> ok
+
+CREATE TABLE SALES(REGION VARCHAR(10), COUNTRY VARCHAR(2), AMOUNT DECIMAL(12, 2));
+> ok
+
+INSERT INTO SALES VALUES ('North', 'DE', 10.00), ('South', 'DE', 20.00), ('North', 'FR', 5.00);
+> update count: 3
+
+SELECT COUNTRY AS REGION, COUNT(*) FROM SALES GROUP BY REGION;
+> exception MUST_GROUP_BY_COLUMN_1
+
+SELECT COUNTRY AS REGION, SUM(AMOUNT) S FROM SALES GROUP BY COUNTRY, REGION ORDER BY S;
+> REGION S
+> ------ -----
+> FR     5.00
+> DE     10.00
+> DE     20.00
+> rows (ordered): 3
+
+SELECT UPPER(COUNTRY) AS COUNTRY, COUNT(*) C FROM SALES GROUP BY COUNTRY ORDER BY COUNTRY;
+> COUNTRY C
+> ------- -
+> DE      2
+> FR      1
+> rows (ordered): 2
+
+SELECT COUNTRY AS C, SUM(AMOUNT) S FROM SALES GROUP BY C ORDER BY C;
+> C  S
+> -- -----
+> DE 30.00
+> FR 5.00
+> rows (ordered): 2
+
+SELECT D.K AS X, COUNT(*) FROM (SELECT COUNTRY AS K, REGION AS X FROM SALES) D GROUP BY X;
+> exception MUST_GROUP_BY_COLUMN_1
+
+DROP TABLE SALES;
+> ok
+
+CREATE TABLE TEST(A INT, B INT) AS VALUES (1, 1), (1, 2), (1, 3), (2, 4);
+> ok
+
+SELECT A FROM TEST INTERSECT (SELECT A FROM TEST FETCH FIRST 3 ROWS ONLY);
+>> 1
+
+SELECT A FROM TEST INTERSECT SELECT DISTINCT ON(B) A FROM TEST ORDER BY A;
+> A
+> -
+> 1
+> 2
+> rows (ordered): 2
+
+DROP TABLE TEST;
+> ok
+
+CREATE TABLE TQ(ID INT, RAIL INT, VAL INT) AS VALUES (1, 1, 11), (1, 2, 22), (1, 3, 33);
+> ok
+
+CREATE VIEW V_TQ AS SELECT * FROM TQ QUALIFY 1 = ROW_NUMBER() OVER (PARTITION BY ID ORDER BY RAIL DESC);
+> ok
+
+SELECT * FROM V_TQ;
+> ID RAIL VAL
+> -- ---- ---
+> 1  3    33
+> rows: 1
+
+SELECT * FROM V_TQ WHERE ID = 1;
+> ID RAIL VAL
+> -- ---- ---
+> 1  3    33
+> rows: 1
+
+WITH W_TQ AS (SELECT * FROM TQ QUALIFY 1 = ROW_NUMBER() OVER (PARTITION BY ID ORDER BY RAIL DESC)) SELECT * FROM W_TQ WHERE W_TQ.ID = 1;
+> ID RAIL VAL
+> -- ---- ---
+> 1  3    33
+> rows: 1
+
+SELECT * FROM (SELECT * FROM TQ QUALIFY 1 = ROW_NUMBER() OVER (PARTITION BY ID ORDER BY RAIL DESC)) DT WHERE DT.ID = 1;
+> ID RAIL VAL
+> -- ---- ---
+> 1  3    33
+> rows: 1
+
+DROP VIEW V_TQ;
+> ok
+
+DROP TABLE TQ;
 > ok

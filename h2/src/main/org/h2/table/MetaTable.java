@@ -1,12 +1,16 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
 package org.h2.table;
 
 import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.stream.Stream;
 
+import org.h2.constraint.Constraint;
 import org.h2.engine.SessionLocal;
 import org.h2.index.Index;
 import org.h2.index.IndexType;
@@ -23,7 +27,7 @@ import org.h2.value.ValueVarchar;
 import org.h2.value.ValueVarcharIgnoreCase;
 
 /**
- * This class is responsible to build the database meta data pseudo tables.
+ * This class is responsible to build the database metadata pseudo tables.
  */
 public abstract class MetaTable extends Table {
 
@@ -47,6 +51,9 @@ public abstract class MetaTable extends Table {
      */
     protected MetaIndex metaIndex;
 
+    private MetaIndex scanIndex;
+    private final ArrayList<Index> indexes = new ArrayList<>(2);
+
     /**
      * Create a new metadata table.
      *
@@ -58,6 +65,15 @@ public abstract class MetaTable extends Table {
         // tableName will be set later
         super(schema, id, null, true, true);
         this.type = type;
+    }
+
+    protected final void setIndexes() {
+        scanIndex = new MetaIndex(this, IndexColumn.wrap(columns), true);
+        indexes.clear();
+        indexes.add(scanIndex);
+        if (metaIndex != null) {
+            indexes.add(metaIndex);
+        }
     }
 
     protected final void setMetaTableName(String upperName) {
@@ -143,15 +159,48 @@ public abstract class MetaTable extends Table {
     }
 
     /**
-     * Check whether to hide the table. Tables are never hidden in the system
+     * Get all tables of this database, including local temporary tables for the
      * session.
      *
-     * @param table the table
-     * @param session the session
-     * @return whether the table is hidden
+     * @param session
+     *            the session
+     * @param indexFrom
+     *            first value or {@code null}
+     * @param indexTo
+     *            last value or {@code null}
+     * @return the stream of tables
      */
-    protected final boolean hideTable(Table table, SessionLocal session) {
-        return table.isHidden() && session != database.getSystemSession();
+    protected final Stream<Table> getAllTables(SessionLocal session, Value indexFrom, Value indexTo) {
+        if (indexFrom != null && indexFrom.equals(indexTo)) {
+            String tableName = indexFrom.getString();
+            if (tableName == null) {
+                return Stream.empty();
+            }
+            return Stream
+                    .concat(database.getAllSchemas().stream()
+                            .map(schema -> schema.getTableOrViewByName(session, tableName)),
+                            Stream.of(session.findLocalTempTable(tableName)).filter(Objects::nonNull))
+                    .filter(Objects::nonNull);
+        } else {
+            return Stream
+                    .concat(database.getAllSchemas().stream()
+                            .flatMap(schema -> schema.getAllTablesAndViews(session).stream()),
+                            session.getLocalTempTables().stream())
+                    .filter(table -> checkIndex(session, table.getName(), indexFrom, indexTo));
+        }
+    }
+
+    /**
+     * Get all constraints of this database, including constraints of local
+     * temporary tables for the session.
+     *
+     * @param session
+     *            the session
+     * @return the stream of constraints
+     */
+    protected final Stream<Constraint> getAllConstraints(SessionLocal session) {
+        return Stream.concat(database.getAllSchemas().stream().flatMap(schema -> schema.getAllConstraints().stream()),
+                session.getLocalTempTableConstraints().values().stream());
     }
 
     /**
@@ -244,19 +293,12 @@ public abstract class MetaTable extends Table {
 
     @Override
     public final Index getScanIndex(SessionLocal session) {
-        return new MetaIndex(this, IndexColumn.wrap(columns), true);
+        return scanIndex;
     }
 
     @Override
-    public final ArrayList<Index> getIndexes() {
-        ArrayList<Index> list = new ArrayList<>(2);
-        if (metaIndex == null) {
-            return list;
-        }
-        list.add(new MetaIndex(this, IndexColumn.wrap(columns), true));
-        // TODO re-use the index
-        list.add(metaIndex);
-        return list;
+    public final List<Index> getIndexes() {
+        return indexes;
     }
 
     @Override

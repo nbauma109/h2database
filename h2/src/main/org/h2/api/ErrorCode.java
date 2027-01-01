@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -404,8 +404,8 @@ public class ErrorCode {
 
     /**
      * The error with code <code>42104</code> is thrown when
-     * trying to query, modify or drop a table or view that does not exists
-     * in this schema and database but it is empty anyway. A common cause is
+     * trying to query, modify or drop a table or view that does not exist
+     * in this schema and database, but it is empty anyway. A common cause is
      * that the wrong database was opened.
      * Example:
      * <pre>
@@ -459,6 +459,18 @@ public class ErrorCode {
     public static final int COLUMN_NOT_FOUND_1 = 42122;
 
     /**
+     * The error with code <code>42123</code> is thrown when the same table
+     * name or alias is used more than once in the same FROM clause.
+     * Example:
+     * <pre>
+     * CREATE TABLE A(ID1 INT);
+     * CREATE TABLE B(ID2 INT);
+     * SELECT * FROM A C JOIN B C;
+     * </pre>
+     */
+    public static final int DUPLICATE_TABLE_ALIAS_1 = 42123;
+
+    /**
      * The error with code <code>42131</code> is thrown when
      * identical expressions should be used, but different
      * expressions were found.
@@ -490,6 +502,16 @@ public class ErrorCode {
      * </pre>
      */
     public static final int NAME_TOO_LONG_2 = 42622;
+    /**
+     * The error with code <code>42809</code> is thrown on attempt
+     * to add value to any type other than enum
+     * Example:
+     * <pre>
+     * statement.executeQuery("CREATE TYPE my_number AS NUMBER");
+     * statement.executeQuery("ALTER TYPE my_number ADD VALUE 'value'");
+     * </pre>
+     */
+    public static final int WRONG_OBJECT_TYPE = 42809;
 
     // 54: program limit exceeded
 
@@ -2323,6 +2345,7 @@ public class ErrorCode {
         case INDEX_NOT_FOUND_1: return "42S12";
         case DUPLICATE_COLUMN_NAME_1: return "42S21";
         case COLUMN_NOT_FOUND_1: return "42S22";
+        case DUPLICATE_TABLE_ALIAS_1: return "42S23";
         case IDENTICAL_EXPRESSIONS_SHOULD_BE_USED: return "42S31";
 
         // 0A: feature not supported

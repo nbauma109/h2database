@@ -1,11 +1,12 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
 package org.h2.expression.condition;
 
 import java.util.ArrayList;
+
 import org.h2.engine.SessionLocal;
 import org.h2.expression.Expression;
 import org.h2.expression.ExpressionColumn;
@@ -400,6 +401,30 @@ public final class Comparison extends Condition {
         }
     }
 
+    public static boolean isSafeIndexCondition(TypeInfo colType, TypeInfo higherType) {
+        if (!TypeInfo.haveSameOrdering(colType, higherType)) {
+            return false;
+        }
+        int cType = colType.getValueType();
+        int hType = higherType.getValueType();
+
+        if (cType == hType) {
+            return true;
+        }
+
+        if (DataType.isNumericType(cType) && DataType.isNumericType(hType)) {
+            boolean cIsInt = cType == Value.TINYINT || cType == Value.SMALLINT
+                    || cType == Value.INTEGER || cType == Value.BIGINT;
+            boolean hIsInt = hType == Value.TINYINT || hType == Value.SMALLINT
+                    || hType == Value.INTEGER || hType == Value.BIGINT;
+
+            if (cIsInt && !hIsInt) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static void createIndexConditions(TableFilter filter, Expression left, Expression right, int compareType) {
         if (compareType == NOT_EQUAL || compareType == NOT_EQUAL_NULL_SAFE) {
             return;
@@ -458,13 +483,15 @@ public final class Comparison extends Condition {
         case SPATIAL_INTERSECTS:
             if (l != null) {
                 TypeInfo colType = l.getType();
-                if (TypeInfo.haveSameOrdering(colType, TypeInfo.getHigherType(colType, right.getType()))) {
+                TypeInfo higherType = TypeInfo.getHigherType(colType, right.getType());
+                if (isSafeIndexCondition(colType, higherType)) {
                     filter.addIndexCondition(IndexCondition.get(compareType, l, right));
                 }
             } else {
                 @SuppressWarnings("null")
                 TypeInfo colType = r.getType();
-                if (TypeInfo.haveSameOrdering(colType, TypeInfo.getHigherType(colType, left.getType()))) {
+                TypeInfo higherType = TypeInfo.getHigherType(colType, left.getType());
+                if (isSafeIndexCondition(colType, higherType)) {
                     filter.addIndexCondition(IndexCondition.get(getReversedCompareType(compareType), r, left));
                 }
             }
@@ -565,7 +592,7 @@ public final class Comparison extends Condition {
      * @return null if no match, the other expression if there is a match
      */
     Expression getIfEquals(Expression match) {
-        if (compareType == EQUAL) {
+        if (compareType == EQUAL && TypeInfo.areComparable(left.getType(), right.getType())) {
             String sql = match.getSQL(DEFAULT_SQL_FLAGS);
             if (left.getSQL(DEFAULT_SQL_FLAGS).equals(sql)) {
                 return right;
@@ -618,7 +645,9 @@ public final class Comparison extends Condition {
      * @return null or the joined IN condition
      */
     Expression optimizeOr(SessionLocal session, Comparison other) {
-        if (compareType == EQUAL && other.compareType == EQUAL) {
+        if (compareType == EQUAL && other.compareType == EQUAL
+                && TypeInfo.areComparable(left.getType(), right.getType())
+                && TypeInfo.areComparable(other.left.getType(), other.right.getType())) {
             Expression left2 = other.left;
             Expression right2 = other.right;
             String l2 = left2.getSQL(DEFAULT_SQL_FLAGS);
@@ -643,12 +672,12 @@ public final class Comparison extends Condition {
         return null;
     }
 
-    private static ConditionIn getConditionIn(Expression left, Expression value1,
+    private static ConditionInList getConditionIn(Expression left, Expression value1,
             Expression value2) {
         ArrayList<Expression> right = new ArrayList<>(2);
         right.add(value1);
         right.add(value2);
-        return new ConditionIn(left, false, false, right);
+        return new ConditionInList(left, false, false, right);
     }
 
     @Override
