@@ -77,7 +77,8 @@ class OracleSequenceTest {
                 .setProperty("hibernate.connection.password", "") //
                 .setProperty("hibernate.dialect", "org.hibernate.dialect.Oracle12cDialect") //
                 .setProperty("hibernate.hbm2ddl.auto", schemaAction) //
-                .setProperty("hibernate.hbm2ddl.halt_on_error", "true") //
+                // not for "create", which first drops objects that do not exist yet
+                .setProperty("hibernate.hbm2ddl.halt_on_error", Boolean.toString("update".equals(schemaAction))) //
                 .buildSessionFactory();
     }
 
