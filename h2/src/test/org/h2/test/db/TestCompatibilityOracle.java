@@ -131,6 +131,16 @@ public class TestCompatibilityOracle extends TestDb {
                 stat = conn.createStatement();
             }
             assertSingleValue(stat, "select * from v", 1);
+            assertSingleValue(stat, "select count(sys.all_sequences.sequence_name) from sys.all_sequences", 1);
+            assertSingleValue(stat, "select count(sys.all_sequences.sequence_name) from all_sequences", 1);
+            assertTrue(stat.executeQuery("select sys.all_sequences.* from sys.all_sequences").next());
+            stat.execute("create view w as select sys.all_sequences.* from sys.all_sequences");
+            if (!config.memory) {
+                conn.close();
+                conn = getConnection(url);
+                stat = conn.createStatement();
+            }
+            assertTrue(stat.executeQuery("select * from w").next());
             conn.close();
         }
     }
