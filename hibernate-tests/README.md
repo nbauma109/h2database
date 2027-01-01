@@ -9,4 +9,4 @@ mvn install:install-file -Dfile="$(ls h2/bin/h2-[0-9]*.jar)" \
 mvn -f hibernate-tests/pom.xml test
 ```
 
-Run with JDK 11 or later.
+Set `JAVA_HOME` to a JDK 11 or later, which `build.sh` requires.
