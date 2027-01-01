@@ -3099,7 +3099,14 @@ public final class Parser extends ParserBase {
     }
 
     private Query parseExplicitTable(int start) {
-        Table table = readTableOrView();
+        String tableName = readIdentifierWithSchema(null);
+        Table table = null;
+        if (schemaName != null && findSchema(schemaName) == null) {
+            table = getImplicitTable(tableName);
+        }
+        if (table == null) {
+            table = readTableOrView(tableName, /*resolveMaterializedView*/true);
+        }
         Select command = new Select(session, currentSelect);
         TableFilter filter = new TableFilter(session, table, null, rightsChecked,
                 command, orderInFrom++, null);
@@ -8174,7 +8181,9 @@ public final class Parser extends ParserBase {
         if (isDualTable(tableName)) {
             return new DualTable(database);
         }
-        if (database.getMode().allSequences && (schemaName == null || equalsToken(schemaName, "SYS"))
+        // The qualified name is available in all modes: stored views use it,
+        // and they are compiled before SET MODE can be executed.
+        if ((schemaName == null ? database.getMode().allSequences : equalsToken(schemaName, "SYS"))
                 && equalsToken(AllSequencesTable.NAME, tableName)) {
             return new AllSequencesTable(database);
         }
