@@ -112,7 +112,25 @@ public class TestCompatibilityOracle extends TestDb {
         // not available in other modes
         stat.execute("set mode regular");
         assertThrows(ErrorCode.TABLE_OR_VIEW_NOT_FOUND_1, stat).executeQuery("select * from all_sequences");
+        assertSingleValue(stat, "select count(*) from sys.all_sequences", 2);
         conn.close();
+
+        // stored views survive reopening when the mode is set with SET MODE
+        if (!config.memory) {
+            deleteDb("oracle");
+            conn = getConnection("oracle");
+            stat = conn.createStatement();
+            stat.execute("set mode oracle");
+            stat.execute("create sequence s");
+            stat.execute("create view v as select sequence_name from all_sequences");
+            stat.execute("create view w as table all_sequences");
+            conn.close();
+            conn = getConnection("oracle");
+            stat = conn.createStatement();
+            assertSingleValue(stat, "select count(*) from v", 1);
+            assertSingleValue(stat, "select count(*) from w", 1);
+            conn.close();
+        }
     }
 
     private void testAllSequencesQualifiedColumns() throws SQLException {
@@ -141,6 +159,9 @@ public class TestCompatibilityOracle extends TestDb {
                 stat = conn.createStatement();
             }
             assertTrue(stat.executeQuery("select * from w").next());
+            assertTrue(stat.executeQuery("table sys.all_sequences").next());
+            stat.execute("create view x as table all_sequences");
+            assertTrue(stat.executeQuery("select * from x").next());
             conn.close();
         }
     }
