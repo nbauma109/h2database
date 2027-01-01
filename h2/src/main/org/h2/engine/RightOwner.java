@@ -13,6 +13,7 @@ import java.util.Map.Entry;
 import org.h2.api.ErrorCode;
 import org.h2.message.DbException;
 import org.h2.schema.Schema;
+import org.h2.table.AllSequencesTable;
 import org.h2.table.DualTable;
 import org.h2.table.MetaTable;
 import org.h2.table.RangeTable;
@@ -123,7 +124,8 @@ public abstract class RightOwner extends DbObject {
         if (database.getPublicRole().isTableRightGrantedRecursive(table, rightMask)) {
             return true;
         }
-        if (table instanceof MetaTable || table instanceof DualTable || table instanceof RangeTable) {
+        if (table instanceof MetaTable || table instanceof DualTable || table instanceof RangeTable
+                || table instanceof AllSequencesTable) {
             // everybody has access to the metadata information
             return true;
         }

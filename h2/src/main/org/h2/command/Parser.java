@@ -369,6 +369,7 @@ import org.h2.schema.Sequence;
 import org.h2.schema.UserAggregate;
 import org.h2.schema.UserDefinedFunction;
 import org.h2.table.CTE;
+import org.h2.table.AllSequencesTable;
 import org.h2.table.Column;
 import org.h2.table.DataChangeDeltaTable;
 import org.h2.table.DataChangeDeltaTable.ResultOption;
@@ -1760,8 +1761,8 @@ public final class Parser extends ParserBase {
             } else {
                 schema = findSchema(schemaName);
                 if (schema == null) {
-                    if (isDualTable(tableName)) {
-                        table = new DualTable(database);
+                    table = getImplicitTable(tableName);
+                    if (table != null) {
                         break label;
                     }
                     throw DbException.get(ErrorCode.SCHEMA_NOT_FOUND_1, schemaName);
@@ -3098,7 +3099,14 @@ public final class Parser extends ParserBase {
     }
 
     private Query parseExplicitTable(int start) {
-        Table table = readTableOrView();
+        String tableName = readIdentifierWithSchema(null);
+        Table table = null;
+        if (schemaName != null && findSchema(schemaName) == null) {
+            table = getImplicitTable(tableName);
+        }
+        if (table == null) {
+            table = readTableOrView(tableName, /*resolveMaterializedView*/true);
+        }
         Select command = new Select(session, currentSelect);
         TableFilter filter = new TableFilter(session, table, null, rightsChecked,
                 command, orderInFrom++, null);
@@ -8162,6 +8170,26 @@ public final class Parser extends ParserBase {
                         && equalsToken("SYSDUMMY1", tableName));
     }
 
+    /**
+     * Returns the built-in table that is available without being defined in the
+     * database. User objects with the same name take precedence over it.
+     *
+     * @param tableName table name.
+     * @return the table, or {@code null}.
+     */
+    private Table getImplicitTable(String tableName) {
+        if (isDualTable(tableName)) {
+            return new DualTable(database);
+        }
+        // The qualified name is available in all modes: stored views use it,
+        // and they are compiled before SET MODE can be executed.
+        if ((schemaName == null ? database.getMode().allSequences : equalsToken(schemaName, "SYS"))
+                && equalsToken(AllSequencesTable.NAME, tableName)) {
+            return new AllSequencesTable(database);
+        }
+        return null;
+    }
+
     private Table readTableOrView() {
         return readTableOrView(readIdentifierWithSchema(null), /*resolveMaterializedView*/true);
     }
@@ -8197,8 +8225,9 @@ public final class Parser extends ParserBase {
                 }
             }
         }
-        if (isDualTable(tableName)) {
-            return new DualTable(database);
+        Table implicitTable = getImplicitTable(tableName);
+        if (implicitTable != null) {
+            return implicitTable;
         }
 
         throw getTableOrViewNotFoundDbException(tableName);

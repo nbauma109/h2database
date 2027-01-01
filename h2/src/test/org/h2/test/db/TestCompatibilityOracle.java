@@ -16,6 +16,7 @@ import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Locale;
 
+import org.h2.api.ErrorCode;
 import org.h2.test.TestBase;
 import org.h2.test.TestDb;
 import org.h2.tools.SimpleResultSet;
@@ -46,7 +47,161 @@ public class TestCompatibilityOracle extends TestDb {
         testDate();
         testSequenceNextval();
         testVarchar();
+        testAllSequences();
+        testAllSequencesQualifiedColumns();
+        testNumberTypeName();
         deleteDb("oracle");
+    }
+
+    private void testAllSequences() throws SQLException {
+        deleteDb("oracle");
+        Connection conn = getConnection("oracle;MODE=Oracle");
+        Statement stat = conn.createStatement();
+        stat.execute("create sequence seq_a start with 5 increment by 50 minvalue 1 maxvalue 1000 nocache");
+        stat.execute("create schema other");
+        stat.execute("create sequence other.seq_b cycle");
+        stat.execute("create table t(id int generated always as identity)");
+        String query = "select sequence_owner, sequence_name, min_value, max_value, increment_by, "
+                + "cycle_flag, last_number from all_sequences order by sequence_name";
+        ResultSet rs = stat.executeQuery(query);
+        assertTrue(rs.next());
+        assertEquals("PUBLIC", rs.getString("sequence_owner"));
+        assertEquals("SEQ_A", rs.getString("sequence_name"));
+        assertEquals(1, rs.getBigDecimal("min_value").intValueExact());
+        assertEquals(1000, rs.getBigDecimal("max_value").intValueExact());
+        assertEquals(50, rs.getBigDecimal("increment_by").intValueExact());
+        assertEquals("N", rs.getString("cycle_flag"));
+        assertEquals(5, rs.getLong("last_number"));
+        assertTrue(rs.next());
+        assertEquals("OTHER", rs.getString("sequence_owner"));
+        assertEquals("SEQ_B", rs.getString("sequence_name"));
+        assertEquals("Y", rs.getString("cycle_flag"));
+        assertFalse(rs.next());
+        assertSingleValue(stat, "select count(*) from sys.all_sequences where sequence_owner = 'OTHER'", 1);
+
+        // cached and not cached sequences
+        stat.execute("create sequence seq_c cache 20");
+        stat.executeQuery("select seq_c.nextval from dual").next();
+        assertSingleValue(stat, "select cache_size from all_sequences where sequence_name = 'SEQ_C'", 20);
+        assertSingleValue(stat, "select last_number from all_sequences where sequence_name = 'SEQ_C'", 21);
+        assertSingleValue(stat, "select cache_size from all_sequences where sequence_name = 'SEQ_A'", 0);
+        stat.execute("drop sequence seq_c");
+
+        // stored view
+        stat.execute("create view v as select sequence_name from all_sequences");
+        if (!config.memory) {
+            conn.close();
+            conn = getConnection("oracle;MODE=Oracle");
+            stat = conn.createStatement();
+        }
+        assertSingleValue(stat, "select count(*) from v", 2);
+
+        // available to users without rights
+        stat.execute("create user test password 'test'");
+        try (Connection userConn = getConnection("oracle;MODE=Oracle", "TEST", getPassword("test"))) {
+            assertSingleValue(userConn.createStatement(), "select count(*) from all_sequences", 2);
+        }
+        stat.execute("drop user test");
+
+        // user objects take precedence
+        stat.execute("create table all_sequences(x int)");
+        assertFalse(stat.executeQuery("select * from all_sequences").next());
+        assertSingleValue(stat, "select count(*) from sys.all_sequences", 2);
+        assertSingleValue(stat, "select count(*) from v", 2);
+        stat.execute("drop table all_sequences");
+
+        // not available in other modes
+        stat.execute("set mode regular");
+        assertThrows(ErrorCode.TABLE_OR_VIEW_NOT_FOUND_1, stat).executeQuery("select * from all_sequences");
+        assertSingleValue(stat, "select count(*) from sys.all_sequences", 2);
+        conn.close();
+
+        // stored views survive reopening when the mode is set with SET MODE
+        if (!config.memory) {
+            deleteDb("oracle");
+            conn = getConnection("oracle");
+            stat = conn.createStatement();
+            stat.execute("set mode oracle");
+            stat.execute("create sequence s");
+            stat.execute("create view v as select sequence_name from all_sequences");
+            stat.execute("create view w as table all_sequences");
+            conn.close();
+            conn = getConnection("oracle");
+            stat = conn.createStatement();
+            assertSingleValue(stat, "select count(*) from v", 1);
+            assertSingleValue(stat, "select count(*) from w", 1);
+            conn.close();
+        }
+    }
+
+    private void testAllSequencesQualifiedColumns() throws SQLException {
+        for (String url : new String[] { "oracle;MODE=Oracle", "oracle;MODE=Oracle;DATABASE_TO_LOWER=TRUE" }) {
+            deleteDb("oracle");
+            Connection conn = getConnection(url);
+            Statement stat = conn.createStatement();
+            stat.execute("create sequence s");
+            String query = "select count(all_sequences.sequence_name) from all_sequences";
+            assertSingleValue(stat, query, 1);
+            assertSingleValue(stat, "select count(ALL_SEQUENCES.SEQUENCE_NAME) from SYS.ALL_SEQUENCES", 1);
+            stat.execute("create view v as " + query.replace(" from ", " c from "));
+            if (!config.memory) {
+                conn.close();
+                conn = getConnection(url);
+                stat = conn.createStatement();
+            }
+            assertSingleValue(stat, "select * from v", 1);
+            assertSingleValue(stat, "select count(sys.all_sequences.sequence_name) from sys.all_sequences", 1);
+            assertSingleValue(stat, "select count(sys.all_sequences.sequence_name) from all_sequences", 1);
+            assertTrue(stat.executeQuery("select sys.all_sequences.* from sys.all_sequences").next());
+            stat.execute("create view w as select sys.all_sequences.* from sys.all_sequences");
+            if (!config.memory) {
+                conn.close();
+                conn = getConnection(url);
+                stat = conn.createStatement();
+            }
+            assertTrue(stat.executeQuery("select * from w").next());
+            assertTrue(stat.executeQuery("table sys.all_sequences").next());
+            stat.execute("create view x as table all_sequences");
+            assertTrue(stat.executeQuery("select * from x").next());
+            conn.close();
+        }
+    }
+
+    private void testNumberTypeName() throws SQLException {
+        testNumberTypeName("oracle;MODE=Oracle");
+        testNumberTypeName("oracle;MODE=Oracle;OLD_INFORMATION_SCHEMA=TRUE");
+
+        // lower case metadata
+        deleteDb("oracle");
+        try (Connection conn = getConnection(
+                "oracle;MODE=Oracle;OLD_INFORMATION_SCHEMA=TRUE;DATABASE_TO_LOWER=TRUE")) {
+            conn.createStatement().execute("create table t(a number(19, 0), b decimal(10, 2))");
+            ResultSet rs = conn.getMetaData().getColumns(null, null, "t", null);
+            assertTrue(rs.next());
+            assertEquals("NUMBER", rs.getString("TYPE_NAME"));
+            assertTrue(rs.next());
+            assertEquals("NUMBER", rs.getString("TYPE_NAME"));
+        }
+    }
+
+    private void testNumberTypeName(String url) throws SQLException {
+        deleteDb("oracle");
+        Connection conn = getConnection(url);
+        Statement stat = conn.createStatement();
+        stat.execute("create table t(a number(19, 0), b decimal(10, 2), c int, d varchar2(10))");
+        assertColumnTypeNames(conn, "NUMBER", "NUMBER", "INTEGER", "CHARACTER VARYING");
+        stat.execute("set mode regular");
+        assertColumnTypeNames(conn, "NUMERIC", "DECIMAL", "INTEGER", "CHARACTER VARYING");
+        conn.close();
+    }
+
+    private void assertColumnTypeNames(Connection conn, String... typeNames) throws SQLException {
+        ResultSet rs = conn.getMetaData().getColumns(null, null, "T", null);
+        for (String typeName : typeNames) {
+            assertTrue(rs.next());
+            assertEquals(typeName, rs.getString("TYPE_NAME"));
+        }
+        assertFalse(rs.next());
     }
 
     private void testNotNullSyntax() throws SQLException {
