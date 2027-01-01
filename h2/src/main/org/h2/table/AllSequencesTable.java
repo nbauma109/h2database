@@ -65,19 +65,22 @@ public class AllSequencesTable extends VirtualConstructedTable {
                 if (sequence.getBelongsToTable()) {
                     continue;
                 }
-                result.addRow(new Value[] { //
-                        ValueVarchar.get(schema.getName(), session), //
-                        ValueVarchar.get(sequence.getName(), session), //
-                        number(sequence.getMinValue()), //
-                        number(sequence.getMaxValue()), //
-                        number(sequence.getIncrement()), //
-                        ValueVarchar.get(sequence.getCycle().isCycle() ? "Y" : "N", session), //
-                        ValueVarchar.get("N", session), //
-                        // H2 uses 1 for NOCACHE, Oracle shows 0
-                        number(sequence.getCacheSize() > 1 ? sequence.getCacheSize() : 0), //
-                        // the high-water mark written to disk, as in Oracle
-                        number(sequence.getPersistedValue()), //
-                });
+                // ALTER SEQUENCE changes several properties at once
+                synchronized (sequence) {
+                    result.addRow(new Value[] { //
+                            ValueVarchar.get(schema.getName(), session), //
+                            ValueVarchar.get(sequence.getName(), session), //
+                            number(sequence.getMinValue()), //
+                            number(sequence.getMaxValue()), //
+                            number(sequence.getIncrement()), //
+                            ValueVarchar.get(sequence.getCycle().isCycle() ? "Y" : "N", session), //
+                            ValueVarchar.get("N", session), //
+                            // H2 uses 1 for NOCACHE, Oracle shows 0
+                            number(sequence.getCacheSize() > 1 ? sequence.getCacheSize() : 0), //
+                            // the high-water mark written to disk, as in Oracle
+                            number(sequence.getPersistedValue()), //
+                    });
+                }
             }
         }
         return result;
