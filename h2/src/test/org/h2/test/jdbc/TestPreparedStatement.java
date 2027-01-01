@@ -1867,7 +1867,8 @@ public class TestPreparedStatement extends TestDb {
         stat.execute("CREATE TABLE TEST(ID BIGINT PRIMARY KEY, T TIMESTAMP WITH TIME ZONE) "
                 + "AS VALUES (1, CURRENT_TIMESTAMP)");
         PreparedStatement prep = conn.prepareStatement("SELECT T = ANY(SELECT CAST(? AS TIMESTAMP)) FROM TEST");
-        prep.setObject(1, LocalDateTime.now());
+        // not now(): the clock of Java 8 has only millisecond precision
+        prep.setObject(1, LocalDateTime.now().minusDays(1));
         ResultSet rs = prep.executeQuery();
         assertTrue(rs.next());
         assertFalse(rs.getBoolean(1));

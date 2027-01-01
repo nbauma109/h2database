@@ -45,7 +45,10 @@ public class TestUpgrade extends TestBase {
         testUpgrade(1, 2, 120);
         testUpgrade(1, 4, 200);
         testUpgrade(2, 2, 224);
-        testUpgrade(2, 5, 252);
+        // H2 2.3.230 and later releases require Java 11
+        if (!System.getProperty("java.specification.version").startsWith("1.")) {
+            testUpgrade(2, 5, 252);
+        }
         testVersionWithoutChecksum();
     }
 
