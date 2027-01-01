@@ -29,3 +29,25 @@ jobs:
         echo $JAVA_OPTS
         export JAVA_OPTS=-Xmx512m
         ./build.sh jar testCI
+
+  hibernate:
+    name: Hibernate tests
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        fetch-depth: 1
+    - name: Set up JDK 17
+      uses: actions/setup-java@v5
+      with:
+        java-version: 17
+        distribution: temurin
+        cache: maven
+    - name: Build H2
+      run: |
+        cd h2
+        ./build.sh jar
+        mvn -B install:install-file -Dfile="$(ls bin/h2-[0-9]*.jar)" \
+          -DgroupId=com.h2database -DartifactId=h2 -Dversion=local -Dpackaging=jar
+    - name: Test
+      run: mvn -B -f hibernate-tests/pom.xml test

@@ -1,0 +1,12 @@
+# Hibernate tests for Oracle compatibility mode
+
+Runs Hibernate's Oracle dialect against the H2 built from this repository. The `Hibernate tests` CI job does:
+
+```sh
+(cd h2 && ./build.sh jar)
+mvn install:install-file -Dfile="$(ls h2/bin/h2-[0-9]*.jar)" \
+    -DgroupId=com.h2database -DartifactId=h2 -Dversion=local -Dpackaging=jar
+mvn -f hibernate-tests/pom.xml test
+```
+
+Run with JDK 11 or later.
