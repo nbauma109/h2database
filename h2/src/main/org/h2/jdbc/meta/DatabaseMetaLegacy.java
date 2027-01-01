@@ -288,7 +288,7 @@ public final class DatabaseMetaLegacy extends DatabaseMetaLocalBase {
                 + "COLUMN_NAME, " //
                 + "DATA_TYPE, " //
                 + (session.getMode().numericColumnsAsNumber //
-                        ? "CASE WHEN TYPE_NAME IN ('NUMERIC', 'DECIMAL') THEN 'NUMBER' ELSE TYPE_NAME END " //
+                        ? "CASE WHEN UPPER(TYPE_NAME) IN ('NUMERIC', 'DECIMAL') THEN 'NUMBER' ELSE TYPE_NAME END " //
                                 + "TYPE_NAME, " //
                         : "TYPE_NAME, ") //
                 + "COLUMN_SIZE, " //
