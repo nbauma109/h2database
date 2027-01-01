@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -29,7 +29,7 @@ public class WriteBuffer {
     private ByteBuffer reuse;
 
     /**
-     * The current buffer (may be replaced if it is too small).
+     * The current buffer (might be replaced if it is too small).
      */
     private ByteBuffer buff;
 
@@ -213,7 +213,7 @@ public class WriteBuffer {
      * Set the position.
      *
      * @param newPosition the new position
-     * @return the new position
+     * @return this
      */
     public WriteBuffer position(int newPosition) {
         buff.position(newPosition);

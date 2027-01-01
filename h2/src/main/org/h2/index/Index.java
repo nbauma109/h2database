@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -7,15 +7,18 @@ package org.h2.index;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Objects;
 
 import org.h2.api.ErrorCode;
 import org.h2.command.query.AllColumnsForPlan;
+import org.h2.constraint.Constraint;
 import org.h2.engine.Constants;
 import org.h2.engine.DbObject;
 import org.h2.engine.NullsDistinct;
 import org.h2.engine.SessionLocal;
 import org.h2.message.DbException;
 import org.h2.message.Trace;
+import org.h2.mode.DefaultNullOrdering;
 import org.h2.result.Row;
 import org.h2.result.RowFactory;
 import org.h2.result.SearchRow;
@@ -144,18 +147,10 @@ public abstract class Index extends SchemaObject {
     }
 
     @Override
-    public final boolean isHidden() {
-        return table.isHidden();
-    }
-
-    @Override
     public String getCreateSQLForCopy(Table targetTable, String quotedName) {
         StringBuilder builder = new StringBuilder("CREATE ");
         builder.append(indexType.getSQL(true));
         builder.append(' ');
-        if (table.isHidden()) {
-            builder.append("IF NOT EXISTS ");
-        }
         builder.append(quotedName);
         builder.append(" ON ");
         targetTable.getSQL(builder, DEFAULT_SQL_FLAGS);
@@ -252,9 +247,10 @@ public abstract class Index extends SchemaObject {
      * @param session the session
      * @param first the first row, or null for no limit
      * @param last the last row, or null for no limit
+     * @param reverse if true, iterate in reverse (descending) order
      * @return the cursor to iterate over the results
      */
-    public abstract Cursor find(SessionLocal session, SearchRow first, SearchRow last);
+    public abstract Cursor find(SessionLocal session, SearchRow first, SearchRow last, boolean reverse);
 
     /**
      * Estimate the cost to search for rows given the search mask.
@@ -268,10 +264,11 @@ public abstract class Index extends SchemaObject {
      * @param filter the current table filter index
      * @param sortOrder the sort order
      * @param allColumnsSet the set of all columns
+     * @param isSelectCommand is this for an SELECT command
      * @return the estimated cost
      */
     public abstract double getCost(SessionLocal session, int[] masks, TableFilter[] filters, int filter,
-            SortOrder sortOrder, AllColumnsForPlan allColumnsSet);
+            SortOrder sortOrder, AllColumnsForPlan allColumnsSet, boolean isSelectCommand);
 
     /**
      * Remove the index.
@@ -311,11 +308,15 @@ public abstract class Index extends SchemaObject {
      * iterate over the result.
      *
      * @param session the session
-     * @param higherThan the lower limit (excluding)
-     * @param last the last row, or null for no limit
+     * @param higherThan the row to start after (excluding), the lower limit
+     *     when iterating in ascending order, the upper limit when
+     *     iterating in reverse order
+     * @param last the last row (limit in iteration direction), or null for no
+     *     limit
+     * @param reverse if true, iterate in reverse (descending) order
      * @return the cursor
      */
-    public Cursor findNext(SessionLocal session, SearchRow higherThan, SearchRow last) {
+    public Cursor findNext(SessionLocal session, SearchRow higherThan, SearchRow last, boolean reverse) {
         throw DbException.getInternalError(toString());
     }
 
@@ -359,10 +360,37 @@ public abstract class Index extends SchemaObject {
     /**
      * Get the used disk space for this index.
      *
+     * @param approximate
+     *            {@code true} to return quick approximation
+     *
      * @return the estimated number of bytes
      */
-    public long getDiskSpaceUsed() {
+    public long getDiskSpaceUsed(boolean approximate) {
         return 0L;
+    }
+
+    /**
+     * Determine if two given rows would result in the same entry in this index
+     *
+     * @param rowOne first row to compare
+     * @param rowTwo second row to compare
+     * @return true if rows are equivalent from this index point of view
+     */
+    public boolean areRowsEquivalent(Row rowOne, Row rowTwo) {
+        if (rowOne == rowTwo) {
+            return true;
+        }
+        if (rowOne.getKey() != rowTwo.getKey()) {
+            return false;
+        }
+        for (int index : columnIds) {
+            Value v1 = rowOne.getValue(index);
+            Value v2 = rowTwo.getValue(index);
+            if (!Objects.equals(v1, v2)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -412,7 +440,7 @@ public abstract class Index extends SchemaObject {
      * Get the index of a column in the list of index columns
      *
      * @param col the column
-     * @return the index (0 meaning first column)
+     * @return the index (0 meaning first column) or {@code -1}
      */
     public int getColumnIndex(Column col) {
         for (int i = 0, len = columns.length; i < len; i++) {
@@ -424,7 +452,20 @@ public abstract class Index extends SchemaObject {
     }
 
     /**
-     * Check if the given column is the first for this index
+     * Whether the value of a column can be read from its indexed representation.
+     *
+     * @param column the column
+     * @return whether an available index value can be used without reading the row
+     */
+    public boolean canGetColumnValue(Column column) {
+        return true;
+    }
+
+    /**
+     * Checks if the given column is the first for this index. For scan indexes
+     * of tables with row identifiers their {@code _ROWID_} column is considered
+     * as the first column (although it isn't included into list), because such
+     * scan indexes are ordered by this virtual column.
      *
      * @param column the column
      * @return true if the given columns is the first
@@ -511,15 +552,30 @@ public abstract class Index extends SchemaObject {
 
     /**
      * Create a duplicate key exception with a message that contains the index
-     * name.
+     * name, or the name of the unique constraint that uses this index.
      *
      * @param key the key values
      * @return the exception
      */
-    public DbException getDuplicateKeyException(String key) {
-        StringBuilder builder = new StringBuilder();
-        getSQL(builder, TRACE_SQL_FLAGS).append(" ON ");
-        table.getSQL(builder, TRACE_SQL_FLAGS);
+    protected DbException getDuplicateKeyException(String key) {
+        StringBuilder builder = new StringBuilder(128);
+        Constraint constraint = null;
+        for (Constraint c : table.getConstraints()) {
+            if (c.usesIndex(this) && c.getConstraintType().isUnique()) {
+                constraint = c;
+                break;
+            }
+        }
+        if (constraint != null) {
+            // Describe the unique constraint instead of its underlying index,
+            // like the primary key violations do.
+            constraint.getSQL(builder, TRACE_SQL_FLAGS).append(' ');
+            table.getSQL(builder.append(constraint.getConstraintType().getSqlName()).append(" ON "),
+                    TRACE_SQL_FLAGS);
+        } else {
+            getSQL(builder, TRACE_SQL_FLAGS).append(" ON ");
+            table.getSQL(builder, TRACE_SQL_FLAGS);
+        }
         getColumnListSQL(builder, TRACE_SQL_FLAGS);
         if (key != null) {
             builder.append(" VALUES ").append(key);
@@ -536,8 +592,14 @@ public abstract class Index extends SchemaObject {
      * @return the message
      */
     protected StringBuilder getDuplicatePrimaryKeyMessage(int mainIndexColumn) {
-        StringBuilder builder = new StringBuilder("PRIMARY KEY ON ");
-        table.getSQL(builder, TRACE_SQL_FLAGS);
+        StringBuilder builder = new StringBuilder(64);
+        for (Constraint constraint : table.getConstraints()) {
+            if (constraint.getConstraintType() == Constraint.Type.PRIMARY_KEY) {
+                constraint.getSQL(builder, TRACE_SQL_FLAGS).append(' ');
+                break;
+            }
+        }
+        table.getSQL(builder.append("PRIMARY KEY ON "), TRACE_SQL_FLAGS);
         if (mainIndexColumn >= 0 && mainIndexColumn < indexColumns.length) {
             builder.append('(');
             indexColumns[mainIndexColumn].getSQL(builder, TRACE_SQL_FLAGS).append(')');
@@ -558,10 +620,11 @@ public abstract class Index extends SchemaObject {
      * @param sortOrder the sort order
      * @param isScanIndex whether this is a "table scan" index
      * @param allColumnsSet the set of all columns
+     * @param isSelectCommand is this a SELECT command (as opposed to INSERT, DELETE, UPDATE)
      * @return the estimated cost
      */
     protected final long getCostRangeIndex(int[] masks, long rowCount, TableFilter[] filters, int filter,
-            SortOrder sortOrder, boolean isScanIndex, AllColumnsForPlan allColumnsSet) {
+            SortOrder sortOrder, boolean isScanIndex, AllColumnsForPlan allColumnsSet, boolean isSelectCommand) {
         rowCount += Constants.COST_ROW_OFFSET;
         int totalSelectivity = 0;
         long rowsCost = rowCount;
@@ -596,6 +659,10 @@ public abstract class Index extends SchemaObject {
                     rowsCost = rowsCost / 3;
                     tryAdditional = true;
                     break;
+                } else if ((mask & IndexCondition.SPATIAL_INTERSECTS) == IndexCondition.SPATIAL_INTERSECTS) {
+                    rowsCost = 2 + rowsCost / 4;
+                    tryAdditional = true;
+                    break;
                 } else {
                     if (mask == 0) {
                         // Adjust counter of used columns (i)
@@ -621,12 +688,20 @@ public abstract class Index extends SchemaObject {
         if (sortOrder != null) {
             sortingCost = 100 + rowCount / 10;
         }
-        if (sortOrder != null && !isScanIndex) {
-            boolean sortOrderMatches = true;
+        if (sortOrder != null && !isScanIndex && filters != null && filter == 0) {
             int coveringCount = 0;
+            // Unlike running out of index columns, or a direction/null-ordering mismatch on
+            // an otherwise-matching column (still usable via a reverse index scan), landing
+            // on a sort column the index doesn't have at that position at all means the rows
+            // still need a real sort from that point on, so it must disqualify the discount
+            // below rather than just cap coveringCount at whatever matched so far.
+            boolean mismatched = false;
             int[] sortTypes = sortOrder.getSortTypesWithNullOrdering();
-            TableFilter tableFilter = filters == null ? null : filters[filter];
-            for (int i = 0, len = sortTypes.length; i < len; i++) {
+            int sortOrderLength = sortTypes.length;
+            TableFilter tableFilter = filters[0];
+            DefaultNullOrdering defaultNullOrdering = getDatabase().getDefaultNullOrdering();
+            boolean reverse = false;
+            for (int i = 0; i < sortOrderLength; i++) {
                 if (i >= indexColumns.length) {
                     // We can still use this index if we are sorting by more
                     // than it's columns, it's just that the coveringCount
@@ -636,22 +711,46 @@ public abstract class Index extends SchemaObject {
                 }
                 Column col = sortOrder.getColumn(i, tableFilter);
                 if (col == null) {
-                    sortOrderMatches = false;
+                    mismatched = true;
                     break;
                 }
-                IndexColumn indexCol = indexColumns[i];
-                if (!col.equals(indexCol.column)) {
-                    sortOrderMatches = false;
+                IndexColumn idxCol = indexColumns[i];
+                if (!col.equals(idxCol.column)) {
+                    mismatched = true;
                     break;
                 }
-                int sortType = sortTypes[i];
-                if (sortType != indexCol.sortType) {
-                    sortOrderMatches = false;
+                boolean mismatch = false;
+                if (col.isNullable()) {
+                    int o1 = defaultNullOrdering.addExplicitNullOrdering(idxCol.sortType);
+                    int o2 = sortTypes[i];
+                    if (i == 0) {
+                        if (o1 != o2) {
+                            if (o1 == SortOrder.inverse(o2)) {
+                                reverse = true;
+                            } else {
+                                mismatch = true;
+                            }
+                        }
+                    } else {
+                        if (o1 != (reverse ? SortOrder.inverse(o2) : o2)) {
+                            mismatch = true;
+                        }
+                    }
+                } else {
+                    boolean different = (idxCol.sortType & SortOrder.DESCENDING) //
+                            != (sortTypes[i] & SortOrder.DESCENDING);
+                    if (i == 0) {
+                        reverse = different;
+                    } else {
+                        mismatch = different != reverse;
+                    }
+                }
+                if (mismatch) {
                     break;
                 }
                 coveringCount++;
             }
-            if (sortOrderMatches) {
+            if (!mismatched && coveringCount > 0) {
                 // "coveringCount" makes sure that when we have two
                 // or more covering indexes, we choose the one
                 // that covers more.
@@ -661,8 +760,10 @@ public abstract class Index extends SchemaObject {
         // If we have two indexes with the same cost, and one of the indexes can
         // satisfy the query without needing to read from the primary table
         // (scan index), make that one slightly lower cost.
+        // For INSERT or UPDATE commands, we have to touch the primary table anyway
+        // so this makes no difference.
         boolean needsToReadFromScanIndex;
-        if (!isScanIndex && allColumnsSet != null) {
+        if (isSelectCommand && !isScanIndex && allColumnsSet != null) {
             needsToReadFromScanIndex = false;
             ArrayList<Column> foundCols = allColumnsSet.get(getTable());
             if (foundCols != null) {
@@ -673,7 +774,7 @@ public abstract class Index extends SchemaObject {
                         continue;
                     }
                     for (Column c2 : columns) {
-                        if (c == c2) {
+                        if (c == c2 && canGetColumnValue(c)) {
                             continue loop;
                         }
                     }
@@ -685,13 +786,18 @@ public abstract class Index extends SchemaObject {
             needsToReadFromScanIndex = true;
         }
         long rc;
-        if (isScanIndex) {
+        if (!isSelectCommand) {
+            // For UPDATE or INSERT, we have to touch the primary table
+            // so the covering index calculations below are irrelevant.
+            rc = rowsCost + sortingCost;
+        } else if (isScanIndex) {
             rc = rowsCost + sortingCost + 20;
         } else if (needsToReadFromScanIndex) {
             rc = rowsCost + rowsCost + sortingCost + 20;
-        } else {
-            // The (20-x) calculation makes sure that when we pick a covering
-            // index, we pick the covering index that has the smallest number of
+        } else { // covering index
+            // The "+ 20" terms above, and the "+ columns.length" term here,
+            // makes sure that when we pick a covering index,
+            // we pick the covering index that has the smallest number of
             // columns (the more columns we have in index - the higher cost).
             // This is faster because a smaller index will fit into fewer data
             // blocks.

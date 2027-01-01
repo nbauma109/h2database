@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -12,7 +12,9 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Random;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
@@ -64,6 +66,7 @@ public class TestOptimizations extends TestDb {
         testInSelectJoin();
         testMinMaxNullOptimization();
         testUseCoveringIndex();
+        testInPredicate();
         // testUseIndexWhenAllColumnsNotInOrderBy();
         if (config.networked) {
             return;
@@ -72,12 +75,17 @@ public class TestOptimizations extends TestDb {
         testOptimizeInJoin();
         testMultiColumnRangeQuery();
         testDistinctOptimization();
+        testDistinctOptimizationDescending();
         testQueryCacheTimestamp();
         if (!config.lazy) {
             testQueryCacheSpeed();
         }
         testQueryCache(true);
         testQueryCache(false);
+        testNestedViewQueryCache();
+        testNestedInQueryCache();
+        testUncommittedQueryCache();
+        testStatementSnapshotQueryCache();
         testIn();
         testMinMaxCountOptimization(true);
         testMinMaxCountOptimization(false);
@@ -339,7 +347,6 @@ public class TestOptimizations extends TestDb {
         Statement stat = conn.createStatement();
         stat.execute("drop table test if exists");
         stat.execute("create table test(id int)");
-        stat.execute("create index idx_id_desc on test(id desc)");
         stat.execute("create index idx_id_asc on test(id)");
         ResultSet rs;
 
@@ -351,7 +358,7 @@ public class TestOptimizations extends TestDb {
         rs = stat.executeQuery("explain select * from test " +
                 "where id < 10 order by id desc");
         rs.next();
-        assertContains(rs.getString(1), "IDX_ID_DESC");
+        assertContains(rs.getString(1), "IDX_ID_ASC");
 
         rs.next();
         stat.execute("drop table test");
@@ -812,6 +819,47 @@ public class TestOptimizations extends TestDb {
         }
     }
 
+    private void testDistinctOptimizationDescending() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations");
+        Statement stat = conn.createStatement();
+        stat.execute("CREATE TABLE T(X INT)");
+        stat.execute("CREATE INDEX I ON T(X)");
+        stat.execute("INSERT INTO T SELECT MOD(X, 5) FROM SYSTEM_RANGE(1, 5000)");
+        stat.execute("ANALYZE");
+        assertDistinct(stat, "ORDER BY X DESC LIMIT 1",
+                new int[] { 4 });
+        assertDistinct(stat, "ORDER BY X DESC LIMIT 3",
+                new int[] { 4, 3, 2 });
+        assertDistinct(stat, "ORDER BY X DESC LIMIT 2 OFFSET 1",
+                new int[] { 3, 2 });
+        assertDistinct(stat, "ORDER BY X DESC",
+                new int[] { 4, 3, 2, 1, 0 });
+        assertDistinct(stat, "ORDER BY X LIMIT 1",
+                new int[] { 0 });
+        assertDistinct(stat, "ORDER BY X LIMIT 3",
+                new int[] { 0, 1, 2 });
+        conn.close();
+    }
+
+    private void assertDistinct(Statement stat, String suffix, int[] expected) throws SQLException {
+        assertEquals(Arrays.toString(expected), Arrays.toString(distinctValues(stat, suffix)));
+    }
+
+    private int[] distinctValues(Statement stat, String suffix) throws SQLException {
+        ResultSet rs = stat.executeQuery("SELECT DISTINCT X FROM T " + suffix);
+        ArrayList<Integer> list = new ArrayList<>();
+        while (rs.next()) {
+            list.add(rs.getInt(1));
+        }
+        int[] result = new int[list.size()];
+        for (int i = 0; i < result.length; i++) {
+            result[i] = list.get(i);
+        }
+        return result;
+    }
+
+
     private static long measureQuerySpeed(Statement stat, String sql, boolean optimized) throws SQLException {
         stat.execute("set OPTIMIZE_REUSE_RESULTS " + (optimized ? "1" : "0"));
         stat.execute(sql);
@@ -848,6 +896,125 @@ public class TestOptimizations extends TestDb {
         assertEquals(2, rs2.getInt(1));
 
         conn.close();
+    }
+
+    private void testNestedViewQueryCache() throws SQLException {
+        deleteDb("optimizations");
+        try (Connection conn = getConnection("optimizations");
+                Statement stat = conn.createStatement()) {
+            stat.execute("SET OPTIMIZE_REUSE_RESULTS 1");
+            stat.execute("CREATE TABLE BASE_TABLE (ID INT)");
+            stat.execute("CREATE VIEW INNER_VIEW AS "
+                    + "SELECT ID, COUNT(*) AS CNT FROM BASE_TABLE GROUP BY ID");
+            stat.execute("CREATE VIEW OUTER_VIEW AS SELECT ID, CNT FROM INNER_VIEW");
+            stat.execute("CREATE VIEW DERIVED_VIEW AS SELECT CNT FROM (SELECT CNT FROM OUTER_VIEW) D");
+            stat.execute("INSERT INTO BASE_TABLE VALUES (1)");
+            conn.setAutoCommit(false);
+            try (PreparedStatement prep = conn.prepareStatement(
+                    "SELECT CNT FROM OUTER_VIEW WHERE ID = 1");
+                    PreparedStatement exists = conn.prepareStatement(
+                        "SELECT EXISTS(SELECT 1 FROM DERIVED_VIEW WHERE CNT > 1)")) {
+                try (ResultSet rs = prep.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals(1, rs.getInt(1));
+                }
+                try (ResultSet rs = exists.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertFalse(rs.getBoolean(1));
+                }
+                stat.execute("INSERT INTO BASE_TABLE VALUES (1)");
+                try (ResultSet rs = prep.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals(2, rs.getInt(1));
+                }
+                try (ResultSet rs = exists.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertTrue(rs.getBoolean(1));
+                }
+                conn.rollback();
+                try (ResultSet rs = prep.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertEquals(1, rs.getInt(1));
+                }
+            }
+        }
+    }
+
+    private void testNestedInQueryCache() throws SQLException {
+        deleteDb("optimizations");
+        try (Connection conn = getConnection("optimizations");
+                Statement stat = conn.createStatement()) {
+            stat.execute("SET OPTIMIZE_REUSE_RESULTS 1");
+            stat.execute("CREATE TABLE TEST(ID INT PRIMARY KEY, PARENT INT)");
+            conn.setAutoCommit(false);
+            stat.execute("INSERT INTO TEST SELECT X, X - 1 FROM SYSTEM_RANGE(1, 20)");
+            String sql = "SELECT ID FROM TEST";
+            for (int i = 0; i < 6; i++) {
+                sql = "SELECT ID FROM TEST WHERE PARENT IN (" + sql + ')';
+            }
+            // Issue #4318: without reuse of subquery results this takes minutes
+            stat.setQueryTimeout(10);
+            assertResult("14", stat, "SELECT COUNT(*) FROM (" + sql + ')');
+        }
+    }
+
+    private void testUncommittedQueryCache() throws SQLException {
+        deleteDb("optimizations");
+        try (Connection conn = getConnection("optimizations");
+                Connection conn2 = getConnection("optimizations");
+                Statement stat = conn.createStatement();
+                Statement stat2 = conn2.createStatement()) {
+            stat.execute("SET OPTIMIZE_REUSE_RESULTS 1");
+            stat.execute("CREATE TABLE PARENT(ID INT PRIMARY KEY)");
+            stat.execute("CREATE TABLE CHILD(PARENT_ID INT CHECK (PARENT_ID IN (SELECT ID FROM PARENT)))");
+            conn.setAutoCommit(false);
+            stat.execute("INSERT INTO PARENT VALUES 1");
+            stat.execute("SAVEPOINT S");
+            try (PreparedStatement prep = conn.prepareStatement(
+                    "SELECT EXISTS(SELECT 1 FROM PARENT WHERE ID = 2)")) {
+                try (ResultSet rs = prep.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertFalse(rs.getBoolean(1));
+                }
+                stat.execute("INSERT INTO PARENT VALUES 2");
+                try (ResultSet rs = prep.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertTrue(rs.getBoolean(1));
+                }
+                // The undo log id is the same as before the rollback, but the rows are not
+                stat.execute("ROLLBACK TO SAVEPOINT S");
+                stat.execute("INSERT INTO PARENT VALUES 3");
+                try (ResultSet rs = prep.executeQuery()) {
+                    assertTrue(rs.next());
+                    assertFalse(rs.getBoolean(1));
+                }
+            }
+            stat.execute("INSERT INTO CHILD VALUES 3");
+            assertThrows(ErrorCode.CHECK_CONSTRAINT_VIOLATED_1, stat2).execute("INSERT INTO CHILD VALUES 3");
+            conn.rollback();
+            // Both transactions have the same number of changes, so their undo log ids are equal
+            conn2.setAutoCommit(false);
+            stat.execute("INSERT INTO PARENT VALUES 1");
+            stat2.execute("INSERT INTO PARENT VALUES 2");
+            stat.execute("INSERT INTO CHILD VALUES 1");
+            assertThrows(ErrorCode.CHECK_CONSTRAINT_VIOLATED_1, stat2).execute("INSERT INTO CHILD VALUES 1");
+        }
+    }
+
+    private void testStatementSnapshotQueryCache() throws SQLException {
+        deleteDb("optimizations");
+        try (Connection conn = getConnection("optimizations");
+                Statement stat = conn.createStatement()) {
+            stat.execute("SET OPTIMIZE_REUSE_RESULTS 1");
+            stat.execute("CREATE TABLE TEST(ID INT PRIMARY KEY)");
+            stat.execute("CREATE VIEW V AS SELECT ID FROM TEST");
+            conn.setAutoCommit(false);
+            stat.execute("INSERT INTO TEST VALUES 1");
+            // The subquery reads the statement snapshot, without the row 2 that MERGE inserts first
+            stat.execute("MERGE INTO TEST USING (VALUES 2, 1) S(X) ON TEST.ID = S.X + 100 "
+                    + "WHEN NOT MATCHED AND S.X NOT IN (SELECT ID FROM V) THEN INSERT VALUES (S.X)");
+            assertResult("2", stat, "SELECT COUNT(*) FROM SYSTEM_RANGE(1, 3) WHERE X IN (SELECT ID FROM V)");
+        }
     }
 
     private void testMinMaxCountOptimization(boolean memory)
@@ -1165,6 +1332,138 @@ public class TestOptimizations extends TestDb {
         rs.next();
         assertContains(rs.getString(1), "/* PUBLIC.TABLE_B_IDX");
         conn.close();
+    }
+
+    private void testInPredicate() throws SQLException {
+        deleteDb("optimizations");
+        Connection conn = getConnection("optimizations");
+        Statement stat = conn.createStatement();
+        stat.execute("CREATE TABLE Q_T(A INT) AS VALUES 1, 3, 4, 2");
+        stat.execute("CREATE TABLE Q_T_A(A INT, PRIMARY KEY(A ASC)) AS VALUES 1, 3, 4, 2");
+        stat.execute("CREATE TABLE Q_T_D(A INT, PRIMARY KEY(A DESC)) AS VALUES 1, 3, 4, 2");
+        stat.execute("CREATE TABLE V_T(V INT) AS VALUES 2, 1, 5, 4");
+        stat.execute("CREATE TABLE V_T_A(V INT, PRIMARY KEY(V ASC)) AS VALUES 2, 1, 5, 4");
+        stat.execute("CREATE TABLE V_T_D(V INT, PRIMARY KEY(V DESC)) AS VALUES 2, 1, 5, 4");
+        for (int q = 1; q <= 3; q++) {
+            for (int qOrder = 1; qOrder <= 3; qOrder++) {
+                testInPredicate(conn, stat, q, qOrder, 0, 1);
+                for (int v = 1; v <= 3; v++) {
+                    for (int vOrder = 1; vOrder <= 3; vOrder++) {
+                        testInPredicate(conn, stat, q, qOrder, v, vOrder);
+                    }
+                }
+            }
+        }
+        conn.close();
+    }
+
+    private void testInPredicate(Connection conn, Statement stat, int q, int qOrder, int v, int vOrder)
+            throws SQLException {
+        StringBuilder builder = new StringBuilder();
+        builder.append("SELECT * FROM ");
+        switch (q) {
+        case 1:
+            builder.append("Q_T");
+            break;
+        case 2:
+            builder.append("Q_T_A");
+            break;
+        case 3:
+            builder.append("Q_T_D");
+            break;
+        default:
+            fail();
+        }
+        builder.append(" WHERE A IN (");
+        switch (v) {
+        case 0:
+            builder.append("2, 1, 5, 4");
+            break;
+        case 1:
+            builder.append("SELECT * FROM V_T");
+            break;
+        case 2:
+            builder.append("SELECT * FROM V_T");
+            break;
+        case 3:
+            builder.append("SELECT * FROM V_T");
+            break;
+        default:
+            fail();
+        }
+        switch (vOrder) {
+        case 1:
+            break;
+        case 2:
+            if (v == 0) {
+                fail();
+            }
+            builder.append(" ORDER BY V ASC");
+            break;
+        case 3:
+            if (v == 0) {
+                fail();
+            }
+            builder.append(" ORDER BY V DESC");
+            break;
+        default:
+            fail();
+        }
+        builder.append(')');
+        switch (qOrder) {
+        case 1:
+            break;
+        case 2:
+            builder.append(" ORDER BY A ASC");
+            break;
+        case 3:
+            builder.append(" ORDER BY A DESC");
+            break;
+        default:
+            fail();
+        }
+        PreparedStatement prep = conn.prepareStatement(builder.toString());
+        ResultSet rs = prep.executeQuery();
+        switch (qOrder) {
+        case 1: {
+            HashSet<Integer> set = new HashSet<>();
+            for (int i = 0; i < 3; i++) {
+                assertTrue(rs.next());
+                set.add(rs.getInt(1));
+            }
+            assertFalse(rs.next());
+            assertTrue(set.contains(1));
+            assertTrue(set.contains(2));
+            assertTrue(set.contains(4));
+            break;
+        }
+        case 2:
+            assertTrue(rs.next());
+            assertEquals(1, rs.getInt(1));
+            assertTrue(rs.next());
+            assertEquals(2, rs.getInt(1));
+            assertTrue(rs.next());
+            assertEquals(4, rs.getInt(1));
+            assertFalse(rs.next());
+            break;
+        case 3:
+            assertTrue(rs.next());
+            assertEquals(4, rs.getInt(1));
+            assertTrue(rs.next());
+            assertEquals(2, rs.getInt(1));
+            assertTrue(rs.next());
+            assertEquals(1, rs.getInt(1));
+            assertFalse(rs.next());
+            break;
+        }
+        prep.close();
+        builder.insert(0, "EXPLAIN ");
+        rs = stat.executeQuery(builder.toString());
+        rs.next();
+        String plan = rs.getString(1);
+        boolean expectedQuerySorted = q > 1 && qOrder > 1;
+        boolean querySorted = plan.endsWith("/* index sorted */");
+        assertEquals(expectedQuerySorted, querySorted);
     }
 
     private void testConditionAndOrDistributiveLaw() throws SQLException {

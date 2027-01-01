@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -22,10 +22,11 @@ import java.sql.RowId;
 import java.sql.SQLException;
 import java.sql.SQLType;
 import java.sql.SQLXML;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.List;
 
 import org.h2.api.ErrorCode;
 import org.h2.command.CommandInterface;
@@ -33,7 +34,7 @@ import org.h2.engine.Session;
 import org.h2.expression.ParameterInterface;
 import org.h2.message.DbException;
 import org.h2.message.TraceObject;
-import org.h2.result.MergedResult;
+import org.h2.result.BatchResult;
 import org.h2.result.ResultInterface;
 import org.h2.result.ResultWithGeneratedKeys;
 import org.h2.util.IOUtils;
@@ -81,7 +82,6 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
 
     protected CommandInterface command;
     private ArrayList<Value[]> batchParameters;
-    private MergedResult batchIdentities;
     private HashMap<String, Integer> cachedColumnLabelMap;
     private final Object generatedKeysRequest;
 
@@ -90,7 +90,7 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
         super(conn, id, resultSetType, resultSetConcurrency);
         this.generatedKeysRequest = generatedKeysRequest;
         setTrace(session.getTrace(), TraceObject.PREPARED_STATEMENT, id);
-        command = conn.prepareCommand(sql, fetchSize);
+        command = conn.prepareCommand(sql);
     }
 
     /**
@@ -116,7 +116,6 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
         try {
             int id = getNextId(TraceObject.RESULT_SET);
             debugCodeAssign("ResultSet", TraceObject.RESULT_SET, id, "executeQuery()");
-            batchIdentities = null;
             final Session session = this.session;
             session.lock();
             try {
@@ -128,7 +127,7 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
                 boolean updatable = resultSetConcurrency == ResultSet.CONCUR_UPDATABLE;
                 try {
                     setExecutingStatement(command);
-                    result = command.executeQuery(maxRows, scrollable);
+                    result = command.executeQuery(maxRows, fetchSize, scrollable);
                     lazy = result.isLazy();
                 } finally {
                     if (!lazy) {
@@ -170,7 +169,6 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
         try {
             debugCodeCall("executeUpdate");
             checkClosed();
-            batchIdentities = null;
             long updateCount = executeUpdateInternal();
             return updateCount <= Integer.MAX_VALUE ? (int) updateCount : SUCCESS_NO_INFO;
         } catch (Exception e) {
@@ -199,7 +197,6 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
         try {
             debugCodeCall("executeLargeUpdate");
             checkClosed();
-            batchIdentities = null;
             return executeUpdateInternal();
         } catch (Exception e) {
             throw logAndConvert(e);
@@ -256,7 +253,7 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
                         returnsResultSet = true;
                         boolean scrollable = resultSetType != ResultSet.TYPE_FORWARD_ONLY;
                         boolean updatable = resultSetConcurrency == ResultSet.CONCUR_UPDATABLE;
-                        ResultInterface result = command.executeQuery(maxRows, scrollable);
+                        ResultInterface result = command.executeQuery(maxRows, fetchSize, scrollable);
                         lazy = result.isLazy();
                         resultSet = new JdbcResultSet(conn, this, command, result, id, scrollable, updatable,
                                 cachedColumnLabelMap);
@@ -1242,7 +1239,6 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
         try {
             super.close();
             batchParameters = null;
-            batchIdentities = null;
             if (command != null) {
                 command.close();
                 command = null;
@@ -1263,25 +1259,24 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
     public int[] executeBatch() throws SQLException {
         try {
             debugCodeCall("executeBatch");
-            if (batchParameters == null) {
-                // Empty batch is allowed, see JDK-4639504 and other issues
-                batchParameters = new ArrayList<>();
-            }
-            batchIdentities = new MergedResult();
-            int size = batchParameters.size();
-            int[] result = new int[size];
-            SQLException exception = new SQLException();
             checkClosed();
+            closeOldResultSet();
+            if (batchParameters == null) {
+                return new int[0];
+            }
+            BatchResult batchResult = executeBatchInternal();
+            long[] longResult = batchResult.getUpdateCounts();
+            int size = longResult.length;
+            int[] intResult = new int[size];
             for (int i = 0; i < size; i++) {
-                long updateCount = executeBatchElement(batchParameters.get(i), exception);
-                result[i] = updateCount <= Integer.MAX_VALUE ? (int) updateCount : SUCCESS_NO_INFO;
+                long updateCount = longResult[i];
+                intResult[i] = updateCount <= Integer.MAX_VALUE ? (int) updateCount : SUCCESS_NO_INFO;
             }
-            batchParameters = null;
-            exception = exception.getNextException();
-            if (exception != null) {
-                throw new JdbcBatchUpdateException(exception, result);
+            List<SQLException> exceptions = batchResult.getExceptions();
+            if (!exceptions.isEmpty()) {
+                throw new JdbcBatchUpdateException(createBatchException(exceptions), intResult);
             }
-            return result;
+            return intResult;
         } catch (Exception e) {
             throw logAndConvert(e);
         }
@@ -1297,22 +1292,16 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
     public long[] executeLargeBatch() throws SQLException {
         try {
             debugCodeCall("executeLargeBatch");
-            if (batchParameters == null) {
-                // Empty batch is allowed, see JDK-4639504 and other issues
-                batchParameters = new ArrayList<>();
-            }
-            batchIdentities = new MergedResult();
-            int size = batchParameters.size();
-            long[] result = new long[size];
-            SQLException exception = new SQLException();
             checkClosed();
-            for (int i = 0; i < size; i++) {
-                result[i] = executeBatchElement(batchParameters.get(i), exception);
+            closeOldResultSet();
+            if (batchParameters == null) {
+                return new long[0];
             }
-            batchParameters = null;
-            exception = exception.getNextException();
-            if (exception != null) {
-                throw new JdbcBatchUpdateException(exception, result);
+            BatchResult batchResult = executeBatchInternal();
+            long[] result = batchResult.getUpdateCounts();
+            List<SQLException> exceptions = batchResult.getExceptions();
+            if (!exceptions.isEmpty()) {
+                throw new JdbcBatchUpdateException(createBatchException(exceptions), result);
             }
             return result;
         } catch (Exception e) {
@@ -1320,38 +1309,37 @@ public class JdbcPreparedStatement extends JdbcStatement implements PreparedStat
         }
     }
 
-    private long executeBatchElement(Value[] set, SQLException exception) {
-        ArrayList<? extends ParameterInterface> parameters = command.getParameters();
-        for (int i = 0, l = set.length; i < l; i++) {
-            parameters.get(i).setValue(set[i], false);
-        }
-        long updateCount;
+    private BatchResult executeBatchInternal() {
+        final Session session = this.session;
+        session.lock();
         try {
-            updateCount = executeUpdateInternal();
-            // Cannot use own implementation, it returns batch identities
-            ResultSet rs = super.getGeneratedKeys();
-            batchIdentities.add(((JdbcResultSet) rs).result);
-        } catch (Exception e) {
-            exception.setNextException(logAndConvert(e));
-            updateCount = Statement.EXECUTE_FAILED;
+            try {
+                setExecutingStatement(command);
+                BatchResult result = command.executeBatchUpdate(batchParameters, generatedKeysRequest);
+                ResultInterface gk = result.getGeneratedKeys();
+                if (gk != null) {
+                    int id = getNextId(TraceObject.RESULT_SET);
+                    generatedKeys = new JdbcResultSet(conn, this, command, gk, id, true, false, false);
+                }
+                batchParameters = null;
+                return result;
+            } finally {
+                setExecutingStatement(null);
+            }
+        } finally {
+            session.unlock();
         }
-        return updateCount;
     }
 
-    @Override
-    public ResultSet getGeneratedKeys() throws SQLException {
-        if (batchIdentities != null) {
-            try {
-                int id = getNextId(TraceObject.RESULT_SET);
-                debugCodeAssign("ResultSet", TraceObject.RESULT_SET, id, "getGeneratedKeys()");
-                checkClosed();
-                generatedKeys = new JdbcResultSet(conn, this, null, batchIdentities.getResult(), id, true, false,
-                        false);
-            } catch (Exception e) {
-                throw logAndConvert(e);
-            }
+    private SQLException createBatchException(List<SQLException> exceptions) {
+        Iterator<SQLException> i = exceptions.iterator();
+        SQLException exception = logAndConvert(i.next()), last = exception;
+        while (i.hasNext()) {
+            SQLException next = i.next();
+            last.setNextException(next);
+            last = next;
         }
-        return super.getGeneratedKeys();
+        return exception;
     }
 
     /**

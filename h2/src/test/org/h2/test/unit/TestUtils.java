@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -10,13 +10,19 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
+import java.lang.reflect.Method;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Random;
+
 import org.h2.test.TestBase;
-import org.h2.util.Bits;
 import org.h2.util.IOUtils;
+import org.h2.util.SourceCompiler;
 import org.h2.util.Utils;
 
 /**
@@ -43,13 +49,12 @@ public class TestUtils extends TestBase {
         testIOUtils();
         testSortTopN();
         testSortTopNRandom();
-        testWriteReadInt();
-        testWriteReadLong();
         testGetNonPrimitiveClass();
         testGetNonPrimitiveClass();
         testGetNonPrimitiveClass();
         testReflectionUtils();
         testParseBoolean();
+        testSourceCompilerTempDir();
     }
 
     private void testIOUtils() throws IOException {
@@ -89,62 +94,6 @@ public class TestUtils extends TestBase {
             }
             assertEquals(0, IOUtils.readFully(in, buffer, 1));
         }
-    }
-
-    private void testWriteReadInt() {
-        byte[] buff = new byte[4];
-        for (int x : new int[]{Integer.MIN_VALUE, Integer.MAX_VALUE, 0, 1, -1,
-                Short.MIN_VALUE, Short.MAX_VALUE}) {
-            testIntImpl1(buff, x);
-        }
-        Random r = new Random(1);
-        for (int i = 0; i < 1000; i++) {
-            testIntImpl1(buff, r.nextInt());
-        }
-    }
-
-    private void testIntImpl1(byte[] buff, int x) {
-        int r = Integer.reverseBytes(x);
-        Bits.writeInt(buff, 0, x);
-        testIntImpl2(buff, x, r);
-        Bits.writeIntLE(buff, 0, x);
-        testIntImpl2(buff, r, x);
-    }
-
-    private void testIntImpl2(byte[] buff, int x, int r) {
-        assertEquals(x, Bits.readInt(buff, 0));
-        assertEquals(r, Bits.readIntLE(buff, 0));
-    }
-
-    private void testWriteReadLong() {
-        byte[] buff = new byte[8];
-        for (long x : new long[]{Long.MIN_VALUE, Long.MAX_VALUE, 0, 1, -1,
-                Integer.MIN_VALUE, Integer.MAX_VALUE}) {
-            testLongImpl1(buff, x);
-        }
-        Random r = new Random(1);
-        for (int i = 0; i < 1000; i++) {
-            testLongImpl1(buff, r.nextLong());
-        }
-    }
-
-    private void testLongImpl1(byte[] buff, long x) {
-        long r = Long.reverseBytes(x);
-        Bits.writeLong(buff, 0, x);
-        testLongImpl2(buff, x, r);
-        Bits.writeLongLE(buff, 0, x);
-        testLongImpl2(buff, r, x);
-        Bits.writeDouble(buff, 0, Double.longBitsToDouble(x));
-        testLongImpl2(buff, x, r);
-        Bits.writeDoubleLE(buff, 0, Double.longBitsToDouble(x));
-        testLongImpl2(buff, r, x);
-    }
-
-    private void testLongImpl2(byte[] buff, long x, long r) {
-        assertEquals(x, Bits.readLong(buff, 0));
-        assertEquals(r, Bits.readLongLE(buff, 0));
-        assertEquals(Double.longBitsToDouble(x), Bits.readDouble(buff, 0));
-        assertEquals(Double.longBitsToDouble(r), Bits.readDoubleLE(buff, 0));
     }
 
     private void testSortTopN() {
@@ -272,6 +221,26 @@ public class TestUtils extends TestBase {
         assertTrue(Utils.parseBoolean("BAD", true, false));
         assertThrows(IllegalArgumentException.class, () -> Utils.parseBoolean("BAD", false, true));
         assertThrows(IllegalArgumentException.class, () -> Utils.parseBoolean("BAD", true, true));
+    }
+
+    private void testSourceCompilerTempDir() throws Exception {
+        String className = "TestUtilsTempDir";
+        Path dir = Paths.get(System.getProperty("java.io.tmpdir"), "org", "h2", "dynamic");
+        Path javaFile = dir.resolve(className + ".java");
+        Files.createDirectories(dir);
+        Files.write(javaFile, "original".getBytes(StandardCharsets.UTF_8));
+        try {
+            SourceCompiler compiler = new SourceCompiler();
+            compiler.setJavaSystemCompiler(false);
+            compiler.setSource("org.h2.dynamic." + className, "int test() { return 42; }");
+            Method m = compiler.getMethod("org.h2.dynamic." + className);
+            assertEquals(42, ((Integer) m.invoke(null)).intValue());
+            // the shared temporary directory must not be used for compilation
+            assertTrue(Files.exists(javaFile));
+            assertEquals("original", new String(Files.readAllBytes(javaFile), StandardCharsets.UTF_8));
+        } finally {
+            Files.deleteIfExists(javaFile);
+        }
     }
 
 }

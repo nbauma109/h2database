@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -34,12 +34,14 @@ import java.util.UUID;
 import org.h2.api.ErrorCode;
 import org.h2.api.Interval;
 import org.h2.engine.Session;
+import org.h2.expression.Format;
 import org.h2.jdbc.JdbcArray;
 import org.h2.jdbc.JdbcBlob;
 import org.h2.jdbc.JdbcClob;
 import org.h2.jdbc.JdbcConnection;
 import org.h2.jdbc.JdbcLob;
 import org.h2.jdbc.JdbcResultSet;
+import org.h2.jdbc.JdbcResultSetMetaData;
 import org.h2.jdbc.JdbcSQLXML;
 import org.h2.message.DbException;
 import org.h2.message.TraceObject;
@@ -86,69 +88,72 @@ public final class ValueToObjectConverter extends TraceObject {
             return ValueNull.INSTANCE;
         } else if (type == Value.JAVA_OBJECT) {
             return ValueJavaObject.getNoCopy(JdbcUtils.serialize(x, session.getJavaObjectSerializer()));
-        } else if (x instanceof Value) {
-            Value v = (Value) x;
+        }
+        Value v;
+        Class<?> clazz;
+        if (x instanceof Value) {
+            v = (Value) x;
             if (v instanceof ValueLob) {
                 session.addTemporaryLob((ValueLob) v);
             }
-            return v;
-        }
-        Class<?> clazz = x.getClass();
-        if (clazz == String.class) {
-            return ValueVarchar.get((String) x, session);
+        } else if ((clazz = x.getClass()) == String.class) {
+            v = ValueVarchar.get((String) x, session);
         } else if (clazz == Long.class) {
-            return ValueBigint.get((Long) x);
+            v = ValueBigint.get((Long) x);
         } else if (clazz == Integer.class) {
-            return ValueInteger.get((Integer) x);
+            v = ValueInteger.get((Integer) x);
         } else if (clazz == Boolean.class) {
-            return ValueBoolean.get((Boolean) x);
+            v = ValueBoolean.get((Boolean) x);
         } else if (clazz == Byte.class) {
-            return ValueTinyint.get((Byte) x);
+            v = ValueTinyint.get((Byte) x);
         } else if (clazz == Short.class) {
-            return ValueSmallint.get((Short) x);
+            v = ValueSmallint.get((Short) x);
         } else if (clazz == Float.class) {
-            return ValueReal.get((Float) x);
+            v = ValueReal.get((Float) x);
         } else if (clazz == Double.class) {
-            return ValueDouble.get((Double) x);
+            v = ValueDouble.get((Double) x);
         } else if (clazz == byte[].class) {
-            return ValueVarbinary.get((byte[]) x);
+            v = ValueVarbinary.get((byte[]) x);
         } else if (clazz == UUID.class) {
-            return ValueUuid.get((UUID) x);
+            v = ValueUuid.get((UUID) x);
         } else if (clazz == Character.class) {
-            return ValueChar.get(((Character) x).toString());
+            v = ValueChar.get(((Character) x).toString());
         } else if (clazz == LocalDate.class) {
-            return JSR310Utils.localDateToValue((LocalDate) x);
+            v = JSR310Utils.localDateToValue((LocalDate) x);
         } else if (clazz == LocalTime.class) {
-            return JSR310Utils.localTimeToValue((LocalTime) x);
+            v = JSR310Utils.localTimeToValue((LocalTime) x);
         } else if (clazz == LocalDateTime.class) {
-            return JSR310Utils.localDateTimeToValue((LocalDateTime) x);
+            v = JSR310Utils.localDateTimeToValue((LocalDateTime) x);
         } else if (clazz == Instant.class) {
-            return JSR310Utils.instantToValue((Instant) x);
+            v = JSR310Utils.instantToValue((Instant) x);
         } else if (clazz == OffsetTime.class) {
-            return JSR310Utils.offsetTimeToValue((OffsetTime) x);
+            v = JSR310Utils.offsetTimeToValue((OffsetTime) x);
         } else if (clazz == OffsetDateTime.class) {
-            return JSR310Utils.offsetDateTimeToValue((OffsetDateTime) x);
+            v = JSR310Utils.offsetDateTimeToValue((OffsetDateTime) x);
         } else if (clazz == ZonedDateTime.class) {
-            return JSR310Utils.zonedDateTimeToValue((ZonedDateTime) x);
+            v = JSR310Utils.zonedDateTimeToValue((ZonedDateTime) x);
         } else if (clazz == Interval.class) {
             Interval i = (Interval) x;
-            return ValueInterval.from(i.getQualifier(), i.isNegative(), i.getLeading(), i.getRemaining());
+            v = ValueInterval.from(i.getQualifier(), i.isNegative(), i.getLeading(), i.getRemaining());
         } else if (clazz == Period.class) {
-            return JSR310Utils.periodToValue((Period) x);
+            v = JSR310Utils.periodToValue((Period) x);
         } else if (clazz == Duration.class) {
-            return JSR310Utils.durationToValue((Duration) x);
-        }
-        if (x instanceof Object[]) {
-            return arrayToValue(session, x);
+            v = JSR310Utils.durationToValue((Duration) x);
+        } else if (x instanceof Object[]) {
+            v = arrayToValue(session, x);
         } else if (GEOMETRY_CLASS != null && GEOMETRY_CLASS.isAssignableFrom(clazz)) {
-            return ValueGeometry.getFromGeometry(x);
+            v = ValueGeometry.getFromGeometry(x);
         } else if (x instanceof BigInteger) {
-            return ValueNumeric.get((BigInteger) x);
+            v = ValueNumeric.get((BigInteger) x);
         } else if (x instanceof BigDecimal) {
-            return ValueNumeric.getAnyScale((BigDecimal) x);
+            v = ValueNumeric.getAnyScale((BigDecimal) x);
         } else {
-            return otherToValue(session, x);
+            v = otherToValue(session, x);
         }
+        if (type == Value.JSON) {
+            v = Format.applyJSON(v);
+        }
+        return v;
     }
 
     private static Value otherToValue(Session session, Object x) {
@@ -226,8 +231,9 @@ public final class ValueToObjectConverter extends TraceObject {
             Value[] list = new Value[columnCount];
             Iterator<Entry<String, TypeInfo>> iterator = columns.entrySet().iterator();
             for (int j = 0; j < columnCount; j++) {
-                list[j] = ValueToObjectConverter.objectToValue(session, rs.getObject(j + 1),
-                        iterator.next().getValue().getValueType());
+                TypeInfo type = iterator.next().getValue();
+                Value v = ValueToObjectConverter.objectToValue(session, rs.getObject(j + 1), type.getValueType());
+                list[j] = meta instanceof JdbcResultSetMetaData ? v.convertTo(type, session) : v;
             }
             if (rs.next()) {
                 throw DbException.get(ErrorCode.DATA_CONVERSION_ERROR_1, "Multi-row ResultSet to ROW value");
@@ -248,7 +254,9 @@ public final class ValueToObjectConverter extends TraceObject {
             int precision = meta.getPrecision(i + 1);
             int scale = meta.getScale(i + 1);
             TypeInfo typeInfo;
-            if (columnType == Value.ARRAY && columnTypeName.endsWith(" ARRAY")) {
+            if (meta instanceof JdbcResultSetMetaData) {
+                typeInfo = ((JdbcResultSetMetaData) meta).getColumnTypeInfo(i + 1);
+            } else if (columnType == Value.ARRAY && columnTypeName.endsWith(" ARRAY")) {
                 typeInfo = TypeInfo
                         .getTypeInfo(Value.ARRAY, -1L, 0,
                                 TypeInfo.getTypeInfo(DataType.getTypeByName(
@@ -283,7 +291,7 @@ public final class ValueToObjectConverter extends TraceObject {
         } else if (type == BigDecimal.class) {
             return (T) value.getBigDecimal();
         } else if (type == BigInteger.class) {
-            return (T) value.getBigDecimal().toBigInteger();
+            return (T) value.getBigInteger();
         } else if (type == String.class) {
             return (T) value.getString();
         } else if (type == Boolean.class) {
@@ -312,7 +320,7 @@ public final class ValueToObjectConverter extends TraceObject {
                 value = value.convertTo(TypeInfo.TYPE_INTERVAL_DAY_TO_SECOND);
             }
             ValueInterval v = (ValueInterval) value;
-            return (T) new Interval(v.getQualifier(), false, v.getLeading(), v.getRemaining());
+            return (T) new Interval(v.getQualifier(), v.isNegative(), v.getLeading(), v.getRemaining());
         } else if (type == LocalDate.class) {
             return (T) JSR310Utils.valueToLocalDate(value, conn);
         } else if (type == LocalTime.class) {

@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -157,13 +157,13 @@ public final class DataUtils {
      * The prefix for chunks ("chunk."). This, plus the chunk id (hex encoded)
      * is the key, and the serialized chunk metadata is the value.
      */
-    public static final String META_CHUNK = "chunk.";
+    public static final String LAYOUT_CHUNK = "chunk.";
 
     /**
      * The prefix for root positions of maps ("root."). This, plus the map id
      * (hex encoded) is the key, and the position (hex encoded) is the value.
      */
-    public static final String META_ROOT = "root.";
+    public static final String LAYOUT_ROOT = "root.";
 
     // The following are key prefixes used in meta map
 
@@ -395,8 +395,9 @@ public final class DataUtils {
      * @param dst the target array
      * @param oldSize the size of the old array
      * @param gapIndex the index of the gap
+     * @param <T> the element type
      */
-    public static void copyWithGap(Object src, Object dst, int oldSize,
+    public static <T> void copyWithGap(T[] src, T[] dst, int oldSize,
             int gapIndex) {
         if (gapIndex > 0) {
             System.arraycopy(src, 0, dst, 0, gapIndex);
@@ -414,8 +415,9 @@ public final class DataUtils {
      * @param dst the target array
      * @param oldSize the size of the old array
      * @param removeIndex the index of the entry to remove
+     * @param <T> the element type
      */
-    public static void copyExcept(Object src, Object dst, int oldSize,
+    public static <T> void copyExcept(T[] src, T[] dst, int oldSize,
             int removeIndex) {
         if (removeIndex > 0 && oldSize > 0) {
             System.arraycopy(src, 0, dst, 0, removeIndex);

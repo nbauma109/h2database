@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -78,6 +78,9 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
 
     private static final ValueSmallint COLUMN_NULLABLE_UNKNOWN_SMALL = ValueSmallint
             .get((short) DatabaseMetaData.columnNullableUnknown);
+
+    private static final ValueSmallint IMPORTED_KEY_NO_ACTION = ValueSmallint
+            .get((short) DatabaseMetaData.importedKeyNoAction);
 
     private static final ValueSmallint IMPORTED_KEY_CASCADE = ValueSmallint
             .get((short) DatabaseMetaData.importedKeyCascade);
@@ -447,10 +450,7 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
             for (SchemaObject object : getTablesForPattern(schema, tableNamePattern)) {
                 Value tableName = getString(object.getName());
                 if (object instanceof Table) {
-                    Table t = (Table) object;
-                    if (!t.isHidden()) {
-                        getTablesAdd(result, catalogValue, schemaValue, tableName, t, false, typesSet);
-                    }
+                    getTablesAdd(result, catalogValue, schemaValue, tableName, (Table) object, false, typesSet);
                 } else {
                     getTablesAdd(result, catalogValue, schemaValue, tableName, ((TableSynonym) object).getSynonymFor(),
                             true, typesSet);
@@ -557,10 +557,7 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
             for (SchemaObject object : getTablesForPattern(schema, tableNamePattern)) {
                 Value tableName = getString(object.getName());
                 if (object instanceof Table) {
-                    Table t = (Table) object;
-                    if (!t.isHidden()) {
-                        getColumnsAdd(result, catalogValue, schemaValue, tableName, t, columnLike);
-                    }
+                    getColumnsAdd(result, catalogValue, schemaValue, tableName, (Table) object, columnLike);
                 } else {
                     TableSynonym s = (TableSynonym) object;
                     Table t = s.getSynonymFor();
@@ -667,9 +664,6 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
                 continue;
             }
             Table t = (Table) object;
-            if (t.isHidden()) {
-                continue;
-            }
             String tableName = t.getName();
             if (!db.equalsIdentifiers(table, tableName)) {
                 continue;
@@ -710,9 +704,6 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
                 continue;
             }
             Table table = (Table) object;
-            if (table.isHidden()) {
-                continue;
-            }
             String tableName = table.getName();
             if (tableLike != null && !tableLike.test(tableName)) {
                 continue;
@@ -827,20 +818,15 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
         }
         for (Schema s : getSchemas(schema)) {
             Table t = s.findTableOrView(session, table);
-            if (t == null || t.isHidden()) {
+            if (t == null) {
                 continue;
             }
-            ArrayList<Constraint> constraints = t.getConstraints();
-            if (constraints == null) {
-                continue;
-            }
-            for (Constraint constraint : constraints) {
+            for (Constraint constraint : t.getConstraints()) {
                 if (constraint.getConstraintType() != Constraint.Type.PRIMARY_KEY) {
                     continue;
                 }
                 IndexColumn[] columns = ((ConstraintUnique) constraint).getColumns();
-                for (int i = 0, l = columns.length; i < l; i++) {
-                    IndexColumn ic = columns[i];
+                for (IndexColumn ic : columns) {
                     Column c = ic.column;
                     TypeInfo type = c.getType();
                     DataType dt = DataType.getDataType(type.getValueType());
@@ -893,14 +879,10 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
         Value catalogValue = getString(db.getShortName());
         for (Schema s : getSchemas(schema)) {
             Table t = s.findTableOrView(session, table);
-            if (t == null || t.isHidden()) {
+            if (t == null) {
                 continue;
             }
-            ArrayList<Constraint> constraints = t.getConstraints();
-            if (constraints == null) {
-                continue;
-            }
-            for (Constraint constraint : constraints) {
+            for (Constraint constraint : t.getConstraints()) {
                 if (constraint.getConstraintType() != Constraint.Type.PRIMARY_KEY) {
                     continue;
                 }
@@ -943,14 +925,10 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
         Value catalogValue = getString(db.getShortName());
         for (Schema s : getSchemas(schema)) {
             Table t = s.findTableOrView(session, table);
-            if (t == null || t.isHidden()) {
+            if (t == null) {
                 continue;
             }
-            ArrayList<Constraint> constraints = t.getConstraints();
-            if (constraints == null) {
-                continue;
-            }
-            for (Constraint constraint : constraints) {
+            for (Constraint constraint : t.getConstraints()) {
                 if (constraint.getConstraintType() != Constraint.Type.REFERENTIAL) {
                     continue;
                 }
@@ -982,14 +960,10 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
         Value catalogValue = getString(db.getShortName());
         for (Schema s : getSchemas(schema)) {
             Table t = s.findTableOrView(session, table);
-            if (t == null || t.isHidden()) {
+            if (t == null) {
                 continue;
             }
-            ArrayList<Constraint> constraints = t.getConstraints();
-            if (constraints == null) {
-                continue;
-            }
-            for (Constraint constraint : constraints) {
+            for (Constraint constraint : t.getConstraints()) {
                 if (constraint.getConstraintType() != Constraint.Type.REFERENTIAL) {
                     continue;
                 }
@@ -1025,14 +999,10 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
         Value catalogValue = getString(db.getShortName());
         for (Schema s : getSchemas(foreignSchema)) {
             Table t = s.findTableOrView(session, foreignTable);
-            if (t == null || t.isHidden()) {
+            if (t == null) {
                 continue;
             }
-            ArrayList<Constraint> constraints = t.getConstraints();
-            if (constraints == null) {
-                continue;
-            }
-            for (Constraint constraint : constraints) {
+            for (Constraint constraint : t.getConstraints()) {
                 if (constraint.getConstraintType() != Constraint.Type.REFERENTIAL) {
                     continue;
                 }
@@ -1125,6 +1095,8 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
 
     private static ValueSmallint getRefAction(ConstraintActionType action) {
         switch (action) {
+        case NO_ACTION:
+            return IMPORTED_KEY_NO_ACTION;
         case CASCADE:
             return IMPORTED_KEY_CASCADE;
         case RESTRICT:
@@ -1242,7 +1214,7 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
         Value catalogValue = getString(db.getShortName());
         for (Schema s : getSchemas(schema)) {
             Table t = s.findTableOrView(session, table);
-            if (t == null || t.isHidden()) {
+            if (t == null) {
                 continue;
             }
             getIndexInfo(catalogValue, getString(s.getName()), t, unique, approximate, result, db);
@@ -1253,57 +1225,54 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
     }
 
     private void getIndexInfo(Value catalogValue, Value schemaValue, Table table, boolean unique, boolean approximate,
-            SimpleResult result, Database db) {
-        ArrayList<Index> indexes = table.getIndexes();
-        if (indexes != null) {
-            for (Index index : indexes) {
-                if (index.getCreateSQL() == null) {
-                    continue;
+                                SimpleResult result, Database db) {
+        for (Index index : table.getIndexes()) {
+            if (index.getCreateSQL() == null) {
+                continue;
+            }
+            int uniqueColumnCount = index.getUniqueColumnCount();
+            if (unique && uniqueColumnCount == 0) {
+                continue;
+            }
+            Value tableValue = getString(table.getName());
+            Value indexValue = getString(index.getName());
+            IndexColumn[] cols = index.getIndexColumns();
+            ValueSmallint type = index.getIndexType().isHash() ? TABLE_INDEX_HASHED : TABLE_INDEX_OTHER;
+            for (int i = 0, l = cols.length; i < l; i++) {
+                IndexColumn c = cols[i];
+                boolean nonUnique = i >= uniqueColumnCount;
+                if (unique && nonUnique) {
+                    break;
                 }
-                int uniqueColumnCount = index.getUniqueColumnCount();
-                if (unique && uniqueColumnCount == 0) {
-                    continue;
-                }
-                Value tableValue = getString(table.getName());
-                Value indexValue = getString(index.getName());
-                IndexColumn[] cols = index.getIndexColumns();
-                ValueSmallint type = index.getIndexType().isHash() ? TABLE_INDEX_HASHED : TABLE_INDEX_OTHER;
-                for (int i = 0, l = cols.length; i < l; i++) {
-                    IndexColumn c = cols[i];
-                    boolean nonUnique = i >= uniqueColumnCount;
-                    if (unique && nonUnique) {
-                        break;
-                    }
-                    result.addRow(
-                            // TABLE_CAT
-                            catalogValue,
-                            // TABLE_SCHEM
-                            schemaValue,
-                            // TABLE_NAME
-                            tableValue,
-                            // NON_UNIQUE
-                            ValueBoolean.get(nonUnique),
-                            // INDEX_QUALIFIER
-                            catalogValue,
-                            // INDEX_NAME
-                            indexValue,
-                            // TYPE
-                            type,
-                            // ORDINAL_POSITION
-                            ValueSmallint.get((short) (i + 1)),
-                            // COLUMN_NAME
-                            getString(c.column.getName()),
-                            // ASC_OR_DESC
-                            getString((c.sortType & SortOrder.DESCENDING) != 0 ? "D" : "A"),
-                            // CARDINALITY
-                            ValueBigint.get(approximate //
-                                    ? index.getRowCountApproximation(session)
-                                    : index.getRowCount(session)),
-                            // PAGES
-                            ValueBigint.get(index.getDiskSpaceUsed() / db.getPageSize()),
-                            // FILTER_CONDITION
-                            ValueNull.INSTANCE);
-                }
+                result.addRow(
+                        // TABLE_CAT
+                        catalogValue,
+                        // TABLE_SCHEM
+                        schemaValue,
+                        // TABLE_NAME
+                        tableValue,
+                        // NON_UNIQUE
+                        ValueBoolean.get(nonUnique),
+                        // INDEX_QUALIFIER
+                        catalogValue,
+                        // INDEX_NAME
+                        indexValue,
+                        // TYPE
+                        type,
+                        // ORDINAL_POSITION
+                        ValueSmallint.get((short) (i + 1)),
+                        // COLUMN_NAME
+                        getString(c.column.getName()),
+                        // ASC_OR_DESC
+                        getString((c.sortType & SortOrder.DESCENDING) != 0 ? "D" : "A"),
+                        // CARDINALITY
+                        ValueBigint.get(approximate //
+                                ? index.getRowCountApproximation(session)
+                                : index.getRowCount(session)),
+                        // PAGES
+                        ValueBigint.get(index.getDiskSpaceUsed(approximate) / db.getPageSize()),
+                        // FILTER_CONDITION
+                        ValueNull.INSTANCE);
             }
         }
     }
@@ -1352,10 +1321,7 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
             for (SchemaObject object : getTablesForPattern(schema, tableNamePattern)) {
                 Value tableName = getString(object.getName());
                 if (object instanceof Table) {
-                    Table t = (Table) object;
-                    if (!t.isHidden()) {
-                        getPseudoColumnsAdd(result, catalogValue, schemaValue, tableName, t, columnLike);
-                    }
+                    getPseudoColumnsAdd(result, catalogValue, schemaValue, tableName, (Table) object, columnLike);
                 } else {
                     TableSynonym s = (TableSynonym) object;
                     Table t = s.getSynonymFor();

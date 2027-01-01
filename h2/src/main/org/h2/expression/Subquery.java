@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -36,8 +36,19 @@ public final class Subquery extends Expression {
 
     private HashSet<ColumnResolver> outerResolvers = new HashSet<>();
 
+    private boolean allRows;
+
     public Subquery(Query query) {
         this.query = query;
+    }
+
+    /**
+     * Marks this subquery as one whose rows are all read with
+     * {@link #getAllRows(SessionLocal)}, so a constant query is not replaced
+     * with its only value.
+     */
+    public void setAllRows() {
+        allRows = true;
     }
 
     @Override
@@ -89,14 +100,16 @@ public final class Subquery extends Expression {
 
     @Override
     public void mapColumns(ColumnResolver resolver, int level, int state) {
-        outerResolvers.add(resolver);
-        query.mapColumns(resolver, level + 1);
+        if (outerResolvers != null) {
+            outerResolvers.add(resolver);
+        }
+        query.mapColumns(resolver, level + 1, true);
     }
 
     @Override
     public Expression optimize(SessionLocal session) {
         query.prepare();
-        if (query.isConstantQuery()) {
+        if (!allRows && query.isConstantQuery()) {
             setType();
             return ValueExpression.get(getValue(session));
         }
@@ -139,7 +152,7 @@ public final class Subquery extends Expression {
 
     @Override
     public StringBuilder getUnenclosedSQL(StringBuilder builder, int sqlFlags) {
-        return builder.append('(').append(query.getPlanSQL(sqlFlags)).append(')');
+        return query.getPlanSQL(builder.append('('), sqlFlags).append(')');
     }
 
     @Override
@@ -162,8 +175,18 @@ public final class Subquery extends Expression {
     }
 
     @Override
+    public TypeInfo getTypeIfStaticallyKnown(SessionLocal session) {
+        if (query.isConstantQuery()) {
+            query.prepare();
+            setType();
+            return expression.getType();
+        }
+        return null;
+    }
+
+    @Override
     public boolean isConstant() {
-        return query.isConstantQuery();
+        return !allRows && query.isConstantQuery();
     }
 
 }

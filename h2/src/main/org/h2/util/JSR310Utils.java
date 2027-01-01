@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -115,7 +115,7 @@ public class JSR310Utils {
     }
 
     /**
-     * Converts a value to a Instant.
+     * Converts a value to an Instant.
      *
      * This method should only be called from Java 8 or later version.
      *
@@ -277,7 +277,7 @@ public class JSR310Utils {
     }
 
     /**
-     * Converts a Instant to a Value.
+     * Converts an Instant to a Value.
      *
      * @param instant
      *            the Instant to convert, not {@code null}

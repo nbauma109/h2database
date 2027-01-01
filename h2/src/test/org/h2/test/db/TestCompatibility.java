@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -15,6 +15,8 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicReference;
+
 import org.h2.api.ErrorCode;
 import org.h2.test.TestBase;
 import org.h2.test.TestDb;
@@ -49,6 +51,8 @@ public class TestCompatibility extends TestDb {
         testPostgreSQL();
         testHsqlDb();
         testMySQL();
+        testNumericWithBooleanComparison();
+        testConcurrentAutoIncrement();
         testDB2();
         testDerby();
         testSybaseAndMSSQLServer();
@@ -63,6 +67,44 @@ public class TestCompatibility extends TestDb {
         deleteDb("compatibility");
 
         testUnknownURL();
+    }
+
+    private void testNumericWithBooleanComparison() throws SQLException {
+        Statement stat = conn.createStatement();
+        stat.execute("CREATE TABLE TEST_BOOLEAN(ID INT, A BOOLEAN, B BOOLEAN, C BOOLEAN, N INT)");
+        stat.execute("INSERT INTO TEST_BOOLEAN VALUES "
+                + "(1, TRUE, FALSE, FALSE, 1), (2, FALSE, TRUE, FALSE, 0), "
+                + "(3, FALSE, FALSE, TRUE, 2), (4, FALSE, FALSE, FALSE, 3), "
+                + "(5, NULL, TRUE, FALSE, NULL), (6, NULL, NULL, NULL, NULL)");
+        for (String mode : new String[] { "LEGACY", "DB2", "HSQLDB", "MSSQLServer", "MariaDB", "MySQL" }) {
+            stat.execute("SET MODE " + mode);
+            assertResult("3", stat, "SELECT COUNT(*) FROM TEST_BOOLEAN WHERE A = 1 OR B = 1");
+            assertResult("3", stat, "SELECT COUNT(*) FROM TEST_BOOLEAN WHERE 1 = A OR 1 = B");
+            assertResult("4", stat, "SELECT COUNT(*) FROM TEST_BOOLEAN WHERE A = 1 OR B = 1 OR C = 1");
+            assertResult("1", stat, "SELECT COUNT(*) FROM TEST_BOOLEAN WHERE A = 1 OR A = 2");
+            assertResult("0", stat, "SELECT COUNT(*) FROM TEST_BOOLEAN WHERE A = 2 OR B = 2");
+            assertResult("4", stat, "SELECT COUNT(*) FROM TEST_BOOLEAN WHERE A IN(B, C) OR A = 1");
+            assertResult("4", stat, "SELECT COUNT(*) FROM TEST_BOOLEAN WHERE A IN(TRUE, FALSE) OR A = 2");
+            assertResult("3", stat, "SELECT COUNT(*) FROM TEST_BOOLEAN WHERE N IN(0, 2) OR N = TRUE");
+            try (PreparedStatement prep = conn.prepareStatement("SELECT COUNT(*) FROM TEST_BOOLEAN "
+                    + "WHERE A = CAST(? AS INTEGER) OR A = CAST(? AS INTEGER)")) {
+                prep.setInt(1, 1);
+                prep.setInt(2, 2);
+                ResultSet rs = prep.executeQuery();
+                assertTrue(rs.next());
+                assertEquals(1, rs.getInt(1));
+                assertFalse(rs.next());
+            }
+            assertThrows(ErrorCode.TYPES_ARE_NOT_COMPARABLE_2, stat)
+                    .executeQuery("SELECT * FROM TEST_BOOLEAN WHERE A IN(0, 1)");
+        }
+        stat.execute("SET MODE REGULAR");
+        assertThrows(ErrorCode.TYPES_ARE_NOT_COMPARABLE_2, stat)
+                .executeQuery("SELECT * FROM TEST_BOOLEAN WHERE A = 1 OR B = 1");
+        assertResult("3", stat, "SELECT COUNT(*) FROM TEST_BOOLEAN WHERE A = TRUE OR B = TRUE");
+        assertResult("2", stat, "SELECT COUNT(*) FROM TEST_BOOLEAN WHERE N = 1 OR N = 2");
+        stat.execute("DROP TABLE TEST_BOOLEAN");
+        stat.close();
     }
 
     private void testCaseSensitiveIdentifiers() throws SQLException {
@@ -361,106 +403,106 @@ public class TestCompatibility extends TestDb {
         testMySQLBytesCheck(prep.executeQuery(), string, bytes);
         stat.execute("DROP TABLE TEST2");
 
-        if (config.memory) {
-            return;
+        if (!config.memory) {
+            // need to reconnect, because meta data tables may be initialized
+            conn.close();
+            conn = getConnection("compatibility;MODE=MYSQL;DATABASE_TO_LOWER=TRUE");
+            stat = conn.createStatement();
+            testLog(Math.log(10), stat);
+
+            DatabaseMetaData meta = conn.getMetaData();
+            assertTrue(meta.storesLowerCaseIdentifiers());
+            assertFalse(meta.storesLowerCaseQuotedIdentifiers());
+            assertFalse(meta.storesMixedCaseIdentifiers());
+            assertFalse(meta.storesMixedCaseQuotedIdentifiers());
+            assertFalse(meta.storesUpperCaseIdentifiers());
+            assertFalse(meta.storesUpperCaseQuotedIdentifiers());
+
+            stat = conn.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE,
+                    ResultSet.CONCUR_UPDATABLE);
+            assertResult("test", stat, "SHOW TABLES");
+            rs = stat.executeQuery("SELECT * FROM TEST");
+            rs.next();
+            rs.updateString(2, "Hallo");
+            rs.updateRow();
+
+            // we used to have an NullPointerException in the MetaTable.checkIndex()
+            // method
+            rs = stat.executeQuery("SELECT * FROM " +
+                    "INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME > 'aaaa'");
+            rs = stat.executeQuery("SELECT * FROM " +
+                    "INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME < 'aaaa'");
+
+            stat.execute("CREATE TABLE TEST_1" +
+                    "(ID INT PRIMARY KEY) ENGINE=InnoDb");
+            stat.execute("CREATE TABLE TEST_2" +
+                    "(ID INT PRIMARY KEY) ENGINE=MyISAM");
+            stat.execute("CREATE TABLE TEST_3" +
+                    "(ID INT PRIMARY KEY) ENGINE=InnoDb charset=UTF8");
+            stat.execute("CREATE TABLE TEST_4" +
+                    "(ID INT PRIMARY KEY) charset=UTF8");
+            stat.execute("CREATE TABLE TEST_5" +
+                    "(ID INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDb auto_increment=3 default charset=UTF8");
+            stat.execute("CREATE TABLE TEST_6" +
+                    "(ID INT AUTO_INCREMENT PRIMARY KEY) " +
+                    "ENGINE=MyISAM default character set UTF8MB4, auto_increment 3");
+            stat.execute("CREATE TABLE TEST_7" +
+                    "(ID INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDb auto_increment=3 charset=UTF8 comment 'text'");
+            stat.execute("CREATE TABLE TEST_8" +
+                    "(ID INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDb auto_increment=3 character set=UTF8");
+            stat.execute("CREATE TABLE TEST_9" +
+                    "(ID INT, KEY TEST_7_IDX(ID) USING BTREE)");
+            stat.execute("CREATE TABLE TEST_10" +
+                    "(ID INT, UNIQUE KEY TEST_10_IDX(ID) USING BTREE)");
+            stat.execute("CREATE TABLE TEST_11(ID INT) COLLATE UTF8");
+            stat.execute("CREATE TABLE TEST_12(ID INT) DEFAULT COLLATE UTF8");
+            stat.execute("CREATE TABLE TEST_13(a VARCHAR(10) COLLATE UTF8MB4)");
+            stat.execute("CREATE TABLE TEST_14(a VARCHAR(10) NULL CHARACTER SET UTF8MB4 COLLATE UTF8MB4_BIN)");
+            stat.execute("ALTER TABLE TEST_14 CONVERT TO CHARACTER SET UTF8MB4 COLLATE UTF8MB4_UNICODE_CI");
+            stat.execute("ALTER TABLE TEST_14 MODIFY a VARCHAR(10) NOT NULL CHARACTER SET UTF8MB4 COLLATE UTF8");
+            assertThrows(ErrorCode.SYNTAX_ERROR_1, stat).execute("CREATE TABLE TEST_99" +
+                    "(ID INT PRIMARY KEY) CHARSET UTF8,");
+            assertThrows(ErrorCode.COLUMN_NOT_FOUND_1, stat).execute("CREATE TABLE TEST_99" +
+                    "(ID INT PRIMARY KEY) AUTO_INCREMENT 100");
+            assertThrows(ErrorCode.COLUMN_NOT_FOUND_1, stat).execute("CREATE TABLE TEST_99" +
+                    "(ID INT) AUTO_INCREMENT 100");
+
+            // this maps to SET REFERENTIAL_INTEGRITY TRUE/FALSE
+            stat.execute("SET foreign_key_checks = 0");
+            stat.execute("SET foreign_key_checks = 1");
+
+            // Check if mysql comments are supported, ensure clean connection
+            conn.close();
+            conn = getConnection("compatibility;MODE=MYSQL;DATABASE_TO_LOWER=TRUE");
+            stat = conn.createStatement();
+            stat.execute("DROP TABLE IF EXISTS TEST_NO_COMMENT");
+            stat.execute("CREATE table TEST_NO_COMMENT " +
+                    "(ID bigint not null auto_increment, " +
+                    "SOME_STR varchar(255), primary key (ID))");
+            // now test creating a table with a comment
+            stat.execute("DROP TABLE IF EXISTS TEST_COMMENT");
+            stat.execute("create table TEST_COMMENT (ID bigint not null auto_increment, " +
+                    "SOME_STR varchar(255), primary key (ID)) comment='Some comment.'");
+            // now test creating a table with a comment and engine
+            // and other typical mysql stuff as generated by hibernate
+            stat.execute("DROP TABLE IF EXISTS TEST_COMMENT_ENGINE");
+            stat.execute("create table TEST_COMMENT_ENGINE " +
+                    "(ID bigint not null auto_increment, " +
+                    "ATTACHMENT_ID varchar(255), " +
+                    "SOME_ITEM_ID bigint not null, primary key (ID), " +
+                    "unique (ATTACHMENT_ID, SOME_ITEM_ID)) " +
+                    "comment='Comment Again' ENGINE=InnoDB");
+
+            stat.execute("CREATE TABLE TEST2(ID INT) ROW_FORMAT=DYNAMIC");
+
+            // check the MySQL index dropping syntax
+            stat.execute("ALTER TABLE TEST_COMMENT_ENGINE ADD CONSTRAINT CommentUnique UNIQUE (SOME_ITEM_ID)");
+            stat.execute("ALTER TABLE TEST_COMMENT_ENGINE DROP INDEX CommentUnique");
+            stat.execute("CREATE INDEX IDX_ATTACHMENT_ID ON TEST_COMMENT_ENGINE (ATTACHMENT_ID)");
+            stat.execute("DROP INDEX IDX_ATTACHMENT_ID ON TEST_COMMENT_ENGINE");
+
+            stat.execute("DROP ALL OBJECTS");
         }
-        // need to reconnect, because meta data tables may be initialized
-        conn.close();
-        conn = getConnection("compatibility;MODE=MYSQL;DATABASE_TO_LOWER=TRUE");
-        stat = conn.createStatement();
-        testLog(Math.log(10), stat);
-
-        DatabaseMetaData meta = conn.getMetaData();
-        assertTrue(meta.storesLowerCaseIdentifiers());
-        assertFalse(meta.storesLowerCaseQuotedIdentifiers());
-        assertFalse(meta.storesMixedCaseIdentifiers());
-        assertFalse(meta.storesMixedCaseQuotedIdentifiers());
-        assertFalse(meta.storesUpperCaseIdentifiers());
-        assertFalse(meta.storesUpperCaseQuotedIdentifiers());
-
-        stat = conn.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE,
-                ResultSet.CONCUR_UPDATABLE);
-        assertResult("test", stat, "SHOW TABLES");
-        rs = stat.executeQuery("SELECT * FROM TEST");
-        rs.next();
-        rs.updateString(2, "Hallo");
-        rs.updateRow();
-
-        // we used to have an NullPointerException in the MetaTable.checkIndex()
-        // method
-        rs = stat.executeQuery("SELECT * FROM " +
-                "INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME > 'aaaa'");
-        rs = stat.executeQuery("SELECT * FROM " +
-                "INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME < 'aaaa'");
-
-        stat.execute("CREATE TABLE TEST_1" +
-                "(ID INT PRIMARY KEY) ENGINE=InnoDb");
-        stat.execute("CREATE TABLE TEST_2" +
-                "(ID INT PRIMARY KEY) ENGINE=MyISAM");
-        stat.execute("CREATE TABLE TEST_3" +
-                "(ID INT PRIMARY KEY) ENGINE=InnoDb charset=UTF8");
-        stat.execute("CREATE TABLE TEST_4" +
-                "(ID INT PRIMARY KEY) charset=UTF8");
-        stat.execute("CREATE TABLE TEST_5" +
-                "(ID INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDb auto_increment=3 default charset=UTF8");
-        stat.execute("CREATE TABLE TEST_6" +
-                "(ID INT AUTO_INCREMENT PRIMARY KEY) ENGINE=MyISAM default character set UTF8MB4, auto_increment 3");
-        stat.execute("CREATE TABLE TEST_7" +
-                "(ID INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDb auto_increment=3 charset=UTF8 comment 'text'");
-        stat.execute("CREATE TABLE TEST_8" +
-                "(ID INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDb auto_increment=3 character set=UTF8");
-        stat.execute("CREATE TABLE TEST_9" +
-                "(ID INT, KEY TEST_7_IDX(ID) USING BTREE)");
-        stat.execute("CREATE TABLE TEST_10" +
-                "(ID INT, UNIQUE KEY TEST_10_IDX(ID) USING BTREE)");
-        stat.execute("CREATE TABLE TEST_11(ID INT) COLLATE UTF8");
-        stat.execute("CREATE TABLE TEST_12(ID INT) DEFAULT COLLATE UTF8");
-        stat.execute("CREATE TABLE TEST_13(a VARCHAR(10) COLLATE UTF8MB4)");
-        stat.execute("CREATE TABLE TEST_14(a VARCHAR(10) NULL CHARACTER SET UTF8MB4 COLLATE UTF8MB4_BIN)");
-        stat.execute("ALTER TABLE TEST_14 CONVERT TO CHARACTER SET UTF8MB4 COLLATE UTF8MB4_UNICODE_CI");
-        stat.execute("ALTER TABLE TEST_14 MODIFY a VARCHAR(10) NOT NULL CHARACTER SET UTF8MB4 COLLATE UTF8");
-        assertThrows(ErrorCode.SYNTAX_ERROR_1, stat).execute("CREATE TABLE TEST_99" +
-                "(ID INT PRIMARY KEY) CHARSET UTF8,");
-        assertThrows(ErrorCode.COLUMN_NOT_FOUND_1, stat).execute("CREATE TABLE TEST_99" +
-                "(ID INT PRIMARY KEY) AUTO_INCREMENT 100");
-        assertThrows(ErrorCode.COLUMN_NOT_FOUND_1, stat).execute("CREATE TABLE TEST_99" +
-                "(ID INT) AUTO_INCREMENT 100");
-
-        // this maps to SET REFERENTIAL_INTEGRITY TRUE/FALSE
-        stat.execute("SET foreign_key_checks = 0");
-        stat.execute("SET foreign_key_checks = 1");
-
-        // Check if mysql comments are supported, ensure clean connection
-        conn.close();
-        conn = getConnection("compatibility;MODE=MYSQL;DATABASE_TO_LOWER=TRUE");
-        stat = conn.createStatement();
-        stat.execute("DROP TABLE IF EXISTS TEST_NO_COMMENT");
-        stat.execute("CREATE table TEST_NO_COMMENT " +
-                "(ID bigint not null auto_increment, " +
-                "SOME_STR varchar(255), primary key (ID))");
-        // now test creating a table with a comment
-        stat.execute("DROP TABLE IF EXISTS TEST_COMMENT");
-        stat.execute("create table TEST_COMMENT (ID bigint not null auto_increment, " +
-                "SOME_STR varchar(255), primary key (ID)) comment='Some comment.'");
-        // now test creating a table with a comment and engine
-        // and other typical mysql stuff as generated by hibernate
-        stat.execute("DROP TABLE IF EXISTS TEST_COMMENT_ENGINE");
-        stat.execute("create table TEST_COMMENT_ENGINE " +
-                "(ID bigint not null auto_increment, " +
-                "ATTACHMENT_ID varchar(255), " +
-                "SOME_ITEM_ID bigint not null, primary key (ID), " +
-                "unique (ATTACHMENT_ID, SOME_ITEM_ID)) " +
-                "comment='Comment Again' ENGINE=InnoDB");
-
-        stat.execute("CREATE TABLE TEST2(ID INT) ROW_FORMAT=DYNAMIC");
-
-        // check the MySQL index dropping syntax
-        stat.execute("ALTER TABLE TEST_COMMENT_ENGINE ADD CONSTRAINT CommentUnique UNIQUE (SOME_ITEM_ID)");
-        stat.execute("ALTER TABLE TEST_COMMENT_ENGINE DROP INDEX CommentUnique");
-        stat.execute("CREATE INDEX IDX_ATTACHMENT_ID ON TEST_COMMENT_ENGINE (ATTACHMENT_ID)");
-        stat.execute("DROP INDEX IDX_ATTACHMENT_ID ON TEST_COMMENT_ENGINE");
-
-        stat.execute("DROP ALL OBJECTS");
 
         conn.close();
         deleteDb("compatibility");
@@ -476,6 +518,49 @@ public class TestCompatibility extends TestDb {
         assertEquals(string, rs.getString(1));
         assertEquals(bytes, rs.getBytes(1));
         assertEquals(bytes, rs.getBytes("C"));
+    }
+
+    private void testConcurrentAutoIncrement() throws SQLException {
+        int nThreads = 50;
+        Thread[] threads = new Thread[nThreads];
+        AtomicReference<SQLException> ref = new AtomicReference<>();
+        Statement stat = conn.createStatement();
+        stat.execute("SET MODE MySQL;");
+        stat.execute("CREATE TABLE TEST(ID INT AUTO_INCREMENT PRIMARY KEY, V INT)");
+        try {
+            for (int i = 0; i < nThreads; i++) {
+                threads[i] = new Thread(() -> {
+                    try (Connection c = getConnection("compatibility;MODE=MYSQL")) {
+                        PreparedStatement ps = c.prepareStatement("INSERT INTO TEST(V) VALUES (?)");
+                        for (int j = 0; j < 1000 && ref.get() == null; j++) {
+                            ps.setInt(1, j);
+                            ps.executeUpdate();
+                        }
+                    } catch (SQLException e) {
+                        ref.compareAndSet(null, e);
+                    }
+                });
+            }
+            for (int i = 0; i < nThreads; i++) {
+                threads[i].start();
+            }
+        } finally {
+            for (int i = 0; i < nThreads; i++) {
+                Thread t = threads[i];
+                if (t != null) {
+                    try {
+                        t.join();
+                    } catch (Exception ignore) {
+                        //
+                    }
+                }
+            }
+            stat.execute("DROP TABLE TEST");
+            SQLException e = ref.get();
+            if (e != null) {
+                throw e;
+            }
+        }
     }
 
     private void testSybaseAndMSSQLServer() throws SQLException {
@@ -781,6 +866,14 @@ public class TestCompatibility extends TestDb {
             ResultSet rs = stat.executeQuery("TABLE INFORMATION_SCHEMA.TABLE_TYPES");
             rs.next();
             assertEquals("TABLE", rs.getString(1));
+            // Lookups by TABLE_NAME in COLUMNS find the table directly
+            stat.execute("CREATE TABLE C(ID INT PRIMARY KEY, V INT)");
+            rs = stat.executeQuery("EXPLAIN SELECT C2.TABLE_NAME FROM INFORMATION_SCHEMA.COLUMNS C1 "
+                    + "JOIN INFORMATION_SCHEMA.COLUMNS C2 ON C2.COLUMN_NAME = C1.COLUMN_NAME "
+                    + "JOIN INFORMATION_SCHEMA.TABLE_PRIVILEGES TP ON TP.TABLE_NAME = C1.TABLE_NAME "
+                    + "WHERE TP.TABLE_NAME = 'C'");
+            rs.next();
+            assertContains(rs.getString(1).replaceAll("\\s+", " "), "\"C1\" /* meta: TABLE_NAME = TP.TABLE_NAME */");
         } finally {
             deleteDb("compatibility");
         }

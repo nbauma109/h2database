@@ -57,7 +57,6 @@ Import-Package: javax.crypto,
  org.slf4j;version="[1.7.0,1.8.0)";resolution:=optional
 Export-Package: org.h2;version="${version}",
  org.h2.api;version="${version}",
- org.h2.constant;version="${version}",
  org.h2.fulltext;version="${version}",
  org.h2.jdbc;version="${version}",
  org.h2.jdbcx;version="${version}",
@@ -70,6 +69,9 @@ Export-Package: org.h2;version="${version}",
  org.h2.mvstore.tx;version="${version}",
  org.h2.mvstore.type;version="${version}",
  org.h2.mvstore.rtree;version="${version}",
+ org.h2.server;version="${version}",
+ org.h2.server.pg;version="${version}",
+ org.h2.server.web;version="${version}",
  org.h2.store.fs;version="${version}"
 Provide-Capability: osgi.service;objectClass:List<String>=org.osgi.service.jdbc.DataSourceFactory
 Premain-Class: org.h2.util.Profiler

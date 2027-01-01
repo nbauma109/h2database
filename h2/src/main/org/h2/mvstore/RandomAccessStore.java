@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -30,6 +30,7 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
     /**
      * The free spaces between the chunks. The first block to use is block 2
      * (the first two blocks are the store header).
+     * Access to this object is protected by {@link #saveChunkLock}
      */
     protected final FreeSpaceBitSet freeSpace = new FreeSpaceBitSet(2, BLOCK_SIZE);
 
@@ -43,6 +44,12 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
 
     private long reservedLow;
     private long reservedHigh;
+    private boolean stopIdleHousekeeping;
+
+    /**
+     * The number of versions after which the store header is written to the file.
+     */
+    private static final int HEADER_FLUSH_INTERVAL = 20;
 
 
     public RandomAccessStore(Map<String, Object> config) {
@@ -73,6 +80,17 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
     @Override
     public void markUsed(long pos, int length) {
         freeSpace.markUsed(pos, length);
+    }
+
+    /**
+     * Check whether the specified area is completely unused.
+     *
+     * @param pos the position in bytes
+     * @param length the number of bytes
+     * @return true if none of the blocks is in use
+     */
+    private boolean isFree(long pos, int length) {
+        return freeSpace.isFree(pos, length);
     }
 
     /**
@@ -116,8 +134,10 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
     }
 
     @Override
-    public void setReuseSpace(boolean reuseSpace) {
+    public synchronized boolean setReuseSpace(boolean reuseSpace) {
+        boolean current = this.reuseSpace;
         this.reuseSpace = reuseSpace;
+        return current;
     }
 
     @Override
@@ -129,6 +149,7 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
     }
 
     private void freeChunkSpace(SFChunk chunk) {
+        assert chunk != null && chunk.isAllocated() : chunk;
         long start = chunk.block * BLOCK_SIZE;
         int length = chunk.len * BLOCK_SIZE;
         free(start, length);
@@ -157,8 +178,9 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
     @Override
     protected final boolean validateFileLength(String msg) {
         assert saveChunkLock.isHeldByCurrentThread();
-        assert getFileLengthInUse() == measureFileLengthInUse() :
-                getFileLengthInUse() + " != " + measureFileLengthInUse() + " " + msg;
+        assert !mvStore.isLockedByCurrentThread() || getFileLengthInUse() == measureFileLengthInUse() :
+                        mvStore.isLockedByCurrentThread() + " && " +
+                        getFileLengthInUse() + " != " + measureFileLengthInUse() + " " + msg;
         return true;
     }
 
@@ -188,7 +210,7 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
         boolean validStoreHeader = false;
         // find out which chunk and version are the newest
         // read the first two blocks
-        ByteBuffer fileHeaderBlocks = readFully((SFChunk)null, 0, 2 * FileStore.BLOCK_SIZE);
+        ByteBuffer fileHeaderBlocks = readFully((SFChunk)null, 0, FileStore.HEADER_SIZE);
         byte[] buff = new byte[FileStore.BLOCK_SIZE];
         for (int i = 0; i <= FileStore.BLOCK_SIZE; i += FileStore.BLOCK_SIZE) {
             fileHeaderBlocks.get(buff);
@@ -230,7 +252,6 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
         if (assumeCleanShutdown) {
             assumeCleanShutdown = DataUtils.readHexInt(storeHeader, FileStore.HDR_CLEAN, 0) != 0;
         }
-//        assert getChunks().size() <= 1 : getChunks().size();
 
         long fileSize = size();
         long blocksInStore = fileSize / FileStore.BLOCK_SIZE;
@@ -248,16 +269,17 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
         Map<Long,SFChunk> validChunksByLocation = new HashMap<>();
         if (assumeCleanShutdown) {
             // quickly check latest 20 chunks referenced in meta table
-            Queue<SFChunk> chunksToVerify = new PriorityQueue<>(20, Collections.reverseOrder(chunkComparator));
+            Queue<SFChunk> chunksToVerify = new PriorityQueue<>(HEADER_FLUSH_INTERVAL,
+                    Collections.reverseOrder(chunkComparator));
             try {
                 setLastChunk(newest);
-                // load the chunk metadata: although meta's root page resides in the lastChunk,
-                // traversing meta map might recursively load another chunk(s)
+                // load the chunk metadata: although root page of layout map resides in the lastChunk,
+                // traversing layout map might recursively load another chunk(s)
                 for (SFChunk c : getChunksFromLayoutMap()) {
-                    // might be there already, due to meta traversal
+                    // might be there already, due to layout traversal
                     // see readPage() ... getChunkIfFound()
                     chunksToVerify.offer(c);
-                    if (chunksToVerify.size() == 20) {
+                    if (chunksToVerify.size() == HEADER_FLUSH_INTERVAL) {
                         chunksToVerify.poll();
                     }
                 }
@@ -269,7 +291,7 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
                         validChunksByLocation.put(test.block, test);
                     }
                 }
-            } catch(IllegalStateException ignored) {
+            } catch (IllegalStateException | AssertionError ignored) {
                 assumeCleanShutdown = false;
             }
         } else {
@@ -290,7 +312,7 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
                         // no (valid) next
                         break;
                     }
-                    SFChunk test = readChunkHeaderAndFooter(newest.next, newest.id + 1);
+                    SFChunk test = readChunkHeaderAndFooter(newest.next, (newest.id + 1) & Chunk.MAX_ID);
                     if (test == null || test.version <= newest.version) {
                         break;
                     }
@@ -325,15 +347,37 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
         }
 
         clear();
-        // build the free space list
-        for (SFChunk c : getChunks().values()) {
-            if (c.isAllocated()) {
-                long start = c.block * FileStore.BLOCK_SIZE;
-                int length = c.len * FileStore.BLOCK_SIZE;
+        // Build the free space list. Chunks which still hold live data are marked
+        // first, so that a stale metadata entry of a chunk without any live data can
+        // never claim space which is actually occupied by real data.
+        ArrayList<SFChunk> deadChunks = new ArrayList<>();
+        for (SFChunk chunk : getChunks().values()) {
+            long start = chunk.block * FileStore.BLOCK_SIZE;
+            int length = chunk.len * FileStore.BLOCK_SIZE;
+            if (chunk.isLive() && chunk.isAllocated() && isFree(start, length)) {
                 markUsed(start, length);
+            } else {
+                // This chunk holds no live data anymore and the space it claims
+                // has already been re-used, i.e. its metadata entry was orphaned
+                // in the layout map. Such an entry references no reachable page,
+                // so discarding it loses nothing, while keeping it would render
+                // the whole file unreadable.
+                deadChunks.add(chunk);
             }
-            if (!c.isLive()) {
-                registerDeadChunk(c);
+        }
+
+        for (SFChunk chunk : deadChunks) {
+            long start = chunk.block * FileStore.BLOCK_SIZE;
+            int length = chunk.len * FileStore.BLOCK_SIZE;
+            if (chunk.isAllocated() && isFree(start, length)) {
+                // if the chunk space does not overlap with live chunks, we postpone removal,
+                // which will be handled by regular reclamation process,
+                // because it may be not ready to be reclaimed yet (time-based or version count retention policy)
+                markUsed(start, length);
+                registerDeadChunk(chunk);
+            } else {
+                // but this chunk is simply invalid, so we remove it right away
+                dropDeadChunk(chunk);
             }
         }
         assert validateFileLength("on open");
@@ -341,7 +385,6 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
 
     @Override
     protected void initializeStoreHeader(long time) {
-        initializeCommonHeaderAttributes(time);
         writeStoreHeader();
     }
 
@@ -368,6 +411,8 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
         // end of the used space is not necessarily the end of the file
         boolean storeAtEndOfFile = filePos + buffer.limit() >= size();
         boolean shouldWriteStoreHeader = shouldWriteStoreHeader(chunk, storeAtEndOfFile);
+        // shouldWriteStoreHeader() must see the previous chunk, but writeStoreHeader()
+        // must reference the chunk just written; update lastChunk here, not after return
         lastChunk = chunk;
         if (shouldWriteStoreHeader) {
             writeStoreHeader();
@@ -386,11 +431,11 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
             if (chunk == null) {
                 writeStoreHeader = true;
             } else if (chunk.next != c.block) {
-                // the last prediction did not matched
+                // the last prediction did not match
                 writeStoreHeader = true;
             } else {
                 long headerVersion = DataUtils.readHexLong(storeHeader, HDR_VERSION, 0);
-                if (chunk.version - headerVersion > 20) {
+                if (chunk.version - headerVersion > HEADER_FLUSH_INTERVAL) {
                     // we write after at least every 20 versions
                     writeStoreHeader = true;
                 } else {
@@ -404,23 +449,31 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
             }
         }
 
-        if (storeHeader.remove(HDR_CLEAN) != null) {
+        if (clearCleanShutdownMark()) {
             writeStoreHeader = true;
         }
         return writeStoreHeader;
     }
 
+    private boolean clearCleanShutdownMark() {
+        return storeHeader.remove(HDR_CLEAN) != null;
+    }
+
+    protected final void removeCleanShutdownMark() {
+        if (clearCleanShutdownMark()) {
+            writeStoreHeader();
+        }
+    }
+
     @Override
     protected final void writeCleanShutdownMark() {
-        shrinkStoreIfPossible(0);
         storeHeader.put(HDR_CLEAN, 1);
         writeStoreHeader();
     }
 
     @Override
     protected final void adjustStoreToLastChunk() {
-        storeHeader.put(HDR_CLEAN, 1);
-        writeStoreHeader();
+        writeCleanShutdownMark();
         readStoreHeader(false);
     }
 
@@ -470,15 +523,18 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
                 } finally {
                     saveChunkLock.unlock();
                 }
+                return null;
             });
         }
     }
 
     private void compactMoveChunks(long moveSize) {
-        long start = getFirstFree() / FileStore.BLOCK_SIZE;
-        Iterable<SFChunk> chunksToMove = findChunksToMove(start, moveSize);
-        if (chunksToMove != null) {
-            compactMoveChunks(chunksToMove);
+        if (isSpaceReused()) {
+            long start = getFirstFree() / FileStore.BLOCK_SIZE;
+            Iterable<SFChunk> chunksToMove = findChunksToMove(start, moveSize);
+            if (chunksToMove != null) {
+                compactMoveChunks(chunksToMove);
+            }
         }
     }
 
@@ -589,7 +645,10 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
         }
     }
 
-    private void writeStoreHeader() {
+    /**
+     * Writes both copies of store header according to current state of a FileStore
+     */
+    protected final void writeStoreHeader() {
         StringBuilder buff = new StringBuilder(112);
         if (hasPersistentData()) {
             storeHeader.put(HDR_BLOCK, lastChunk.block);
@@ -602,9 +661,9 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
         DataUtils.appendMap(buff, HDR_FLETCHER, checksum);
         buff.append('\n');
         bytes = buff.toString().getBytes(StandardCharsets.ISO_8859_1);
-        ByteBuffer header = ByteBuffer.allocate(2 * BLOCK_SIZE);
+        ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE);
         header.put(bytes);
-        header.position(BLOCK_SIZE);
+        header.position(HEADER_SIZE >> 1);
         header.put(bytes);
         header.rewind();
         writeFully(null, 0, header);
@@ -625,7 +684,7 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
 
     private boolean moveChunkInside(SFChunk chunkToMove, long boundary) {
         boolean res = chunkToMove.block >= boundary &&
-                predictAllocation(chunkToMove.len, boundary, -1) < boundary &&
+                predictAllocation(chunkToMove.len, boundary, -1) + chunkToMove.len <= boundary &&
                 moveChunk(chunkToMove, boundary, -1);
         assert !res || chunkToMove.block + chunkToMove.len <= boundary;
         return res;
@@ -648,22 +707,29 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
         if (!getChunks().containsKey(chunk.id)) {
             return false;
         }
-        long start = chunk.block * FileStore.BLOCK_SIZE;
+        long originalBlock = chunk.block;
+        long start = originalBlock * FileStore.BLOCK_SIZE;
         int length = chunk.len * FileStore.BLOCK_SIZE;
         long pos = allocate(length, reservedAreaLow, reservedAreaHigh);
-        long block = pos / FileStore.BLOCK_SIZE;
-        // in the absence of a reserved area,
-        // block should always move closer to the beginning of the file
-        assert reservedAreaHigh > 0 || block <= chunk.block : block + " " + chunk;
-        ByteBuffer readBuff = readFully(chunk, start, length);
-        writeFully(null, pos, readBuff);
-        free(start, length);
-        // can not set chunk's new block/len until it's fully written at new location,
-        // because concurrent reader can pick it up prematurely,
-        chunk.block = block;
-        chunk.next = 0;
-        saveChunkMetadataChanges(chunk);
-        return true;
+        try {
+            long block = pos / FileStore.BLOCK_SIZE;
+            // in the absence of a reserved area,
+            // block should always move closer to the beginning of the file
+            assert reservedAreaHigh > 0 || block <= chunk.block : block + " " + chunk;
+            ByteBuffer readBuff = readFully(chunk, start, length);
+            writeFully(null, pos, readBuff);
+            // can not set chunk's new block until it's fully written at new location,
+            // because concurrent reader can pick it up prematurely,
+            chunk.block = block;
+            chunk.next = 0;
+            free(start, length);
+            saveChunkMetadataChanges(chunk);
+            return true;
+        } catch (Throwable e) {
+            chunk.block = originalBlock;
+            free(pos, length);
+            throw e;
+        }
     }
 
     /**
@@ -674,10 +740,17 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
      */
     @Override
     protected void shrinkStoreIfPossible(int minPercent) {
-        assert saveChunkLock.isHeldByCurrentThread();
-        long result = getFileLengthInUse();
-        assert result == measureFileLengthInUse() : result + " != " + measureFileLengthInUse();
+        assert validateStoreSize();
         shrinkIfPossible(minPercent);
+    }
+
+    private boolean validateStoreSize() {
+        assert saveChunkLock.isHeldByCurrentThread();
+        if (mvStore.isLockedByCurrentThread()) {
+            long result = getFileLengthInUse();
+            assert result == measureFileLengthInUse() : result + " != " + measureFileLengthInUse();
+        }
+        return true;
     }
 
     private void shrinkIfPossible(int minPercent) {
@@ -702,13 +775,18 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
 
     @Override
     protected void doHousekeeping(MVStore mvStore) throws InterruptedException {
+        boolean idle = isIdle();
+        int rewritableChunksFillRate = getRewritableChunksFillRate();
+        if (idle && stopIdleHousekeeping) {
+            return;
+        }
         int autoCommitMemory = mvStore.getAutoCommitMemory();
-        int fillRate = getFillRate();
-        if (isFragmented() && fillRate < getAutoCompactFillRate()) {
-
+        int fileFillRate = getFillRate();
+        long chunksTotalSize = size() * fileFillRate / 100;
+        if (isFragmented() && fileFillRate < getAutoCompactFillRate()) {
             mvStore.tryExecuteUnderStoreLock(() -> {
                 int moveSize = 2 * autoCommitMemory;
-                if (isIdle()) {
+                if (idle) {
                     moveSize *= 4;
                 }
                 compactMoveChunks(101, moveSize, mvStore);
@@ -716,28 +794,36 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
             });
         }
 
-        int chunksFillRate = getRewritableChunksFillRate();
-        int adjustedChunksFillRate = 100 - (100 - chunksFillRate) / 2;
-        int fillRateToCompare = isIdle() ? chunksFillRate : adjustedChunksFillRate;
-        if (fillRateToCompare < getTargetFillRate()) {
+        int chunksFillRate = getChunksFillRate();
+        int adjustedUpFillRate = 50 + rewritableChunksFillRate / 2;
+        int fillRateToCompare = idle ? rewritableChunksFillRate : adjustedUpFillRate;
+        if (fillRateToCompare < getTargetFillRate(idle)) {
+            int targetFillRate = idle ? adjustedUpFillRate : rewritableChunksFillRate;
             mvStore.tryExecuteUnderStoreLock(() -> {
                 int writeLimit = autoCommitMemory;
-                if (!isIdle()) {
+                if (!idle) {
                     writeLimit /= 4;
                 }
-                if (rewriteChunks(writeLimit, isIdle() ? adjustedChunksFillRate : chunksFillRate)) {
+                if (rewriteChunks(writeLimit, targetFillRate)) {
                     dropUnusedChunks();
                 }
                 return true;
             });
         }
+        stopIdleHousekeeping = false;
+        if (idle) {
+            int currentChunksFillRate = getChunksFillRate();
+            long currentTotalChunksSize = size() * getFillRate() / 100;
+            stopIdleHousekeeping = currentTotalChunksSize > chunksTotalSize
+                    || currentTotalChunksSize == chunksTotalSize && currentChunksFillRate <= chunksFillRate;
+        }
     }
 
-    private int getTargetFillRate() {
+    private int getTargetFillRate(boolean idle) {
         int targetRate = getAutoCompactFillRate();
         // use a lower fill rate if there were any file operations since the last time
-        if (!isIdle()) {
-            targetRate /= 2;
+        if (!idle) {
+            targetRate = targetRate * targetRate / 100;
         }
         return targetRate;
     }
@@ -770,10 +856,6 @@ public abstract class RandomAccessStore extends FileStore<SFChunk>
      */
     private long getAfterLastBlock() {
         assert saveChunkLock.isHeldByCurrentThread();
-        return getAfterLastBlock_();
-    }
-
-    protected long getAfterLastBlock_() {
         return freeSpace.getAfterLastBlock();
     }
 

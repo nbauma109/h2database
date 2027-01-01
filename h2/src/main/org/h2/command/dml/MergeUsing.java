@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -56,13 +56,22 @@ public final class MergeUsing extends DataChangeStatement {
      */
     Expression onCondition;
 
-    private ArrayList<When> when = Utils.newSmallArrayList();
+    private final ArrayList<When> when = Utils.newSmallArrayList();
 
     /**
      * Contains _ROWID_ of processed rows. Row
      * identities are remembered to prevent duplicate updates of the same row.
      */
     private final HashSet<Long> targetRowidsRemembered = new HashSet<>();
+
+    /**
+     * Target rows as they were before this statement changed them with a
+     * WHEN MATCHED DELETE or UPDATE. If the action removes the row or makes
+     * the ON condition false for it, the join no longer produces a match for
+     * the following source rows, although they still match the same target
+     * row and must be rejected as a duplicate match.
+     */
+    private final ArrayList<Row> affectedTargetRowsBefore = new ArrayList<>();
 
     public MergeUsing(SessionLocal session, TableFilter targetTableFilter) {
         super(session);
@@ -73,6 +82,7 @@ public final class MergeUsing extends DataChangeStatement {
     public long update(ResultTarget deltaChangeCollector, ResultOption deltaChangeCollectionMode) {
         long countUpdatedRows = 0;
         targetRowidsRemembered.clear();
+        affectedTargetRowsBefore.clear();
         checkRights();
         setCurrentRowNumber(0);
         sourceTableFilter.startQuery(session);
@@ -91,7 +101,7 @@ public final class MergeUsing extends DataChangeStatement {
                     Row backupTarget = targetTableFilter.get();
                     sourceTableFilter.set(missedSource);
                     targetTableFilter.set(table.getNullRow());
-                    countUpdatedRows += merge(true, deltaChangeCollector, deltaChangeCollectionMode);
+                    countUpdatedRows += merge(findWhen(true), deltaChangeCollector, deltaChangeCollectionMode);
                     sourceTableFilter.set(source);
                     targetTableFilter.set(backupTarget);
                     count++;
@@ -100,63 +110,93 @@ public final class MergeUsing extends DataChangeStatement {
             }
             setCurrentRowNumber(count + 1);
             boolean nullRow = targetTableFilter.isNullRow();
+            When w = findWhen(nullRow);
             if (!nullRow) {
-                Row targetRow = targetTableFilter.get();
-                if (table.isRowLockable()) {
-                    Row lockedRow = table.lockRow(session, targetRow, -1);
-                    if (lockedRow == null) {
-                        if (previousSource != source) {
-                            missedSource = source;
+                Row row = targetTableFilter.get();
+                // Like UPDATE and DELETE, lock only the rows that an action applies to
+                Row targetRow = w != null ? lockAndRecheckCondition(targetTableFilter, onCondition) : row;
+                if (targetRow != null) {
+                    if (targetRow != row) {
+                        w = findWhen(false);
+                    }
+                    if (hasRowId) {
+                        long targetRowId = targetRow.getKey();
+                        if (!targetRowidsRemembered.add(targetRowId)) {
+                            throw DbException.get(ErrorCode.DUPLICATE_KEY_1,
+                                    "Merge using ON column expression, " +
+                                    "duplicate _ROWID_ target record already processed:_ROWID_="
+                                            + targetRowId + ":in:"
+                                            + targetTableFilter.getTable());
                         }
-                        continue;
+                        affectedTargetRowsBefore.add(targetRow);
                     }
-                    if (!targetRow.hasSharedData(lockedRow)) {
-                        targetRow = lockedRow;
-                        targetTableFilter.set(targetRow);
-                        if (!onCondition.getBooleanValue(session)) {
-                            if (previousSource != source) {
-                                missedSource = source;
-                            }
-                            continue;
-                        }
+                } else {
+                    if (previousSource != source) {
+                        missedSource = source;
                     }
-                }
-                if (hasRowId) {
-                    long targetRowId = targetRow.getKey();
-                    if (!targetRowidsRemembered.add(targetRowId)) {
-                        throw DbException.get(ErrorCode.DUPLICATE_KEY_1,
-                                "Merge using ON column expression, " +
-                                "duplicate _ROWID_ target record already processed:_ROWID_="
-                                        + targetRowId + ":in:"
-                                        + targetTableFilter.getTable());
-                    }
+                    continue;
                 }
             }
-            countUpdatedRows += merge(nullRow, deltaChangeCollector, deltaChangeCollectionMode);
+            countUpdatedRows += merge(w, deltaChangeCollector, deltaChangeCollectionMode);
             count++;
             previousSource = source;
         }
         if (missedSource != null) {
             sourceTableFilter.set(missedSource);
             targetTableFilter.set(table.getNullRow());
-            countUpdatedRows += merge(true, deltaChangeCollector, deltaChangeCollectionMode);
+            countUpdatedRows += merge(findWhen(true), deltaChangeCollector, deltaChangeCollectionMode);
         }
         targetRowidsRemembered.clear();
+        affectedTargetRowsBefore.clear();
         table.fire(session, evaluateTriggerMasks(), false);
         return countUpdatedRows;
     }
 
-    private int merge(boolean nullRow, ResultTarget deltaChangeCollector, ResultOption deltaChangeCollectionMode) {
+    private When findWhen(boolean nullRow) {
+        if (nullRow) {
+            // A source row without a match may still match a target row that
+            // this statement has already deleted or updated in a way that
+            // hides it from the join; that is a duplicate match.
+            checkNotMatchedAgainstAffected();
+        }
         for (When w : when) {
             if (w.getClass() == WhenNotMatched.class == nullRow) {
                 Expression condition = w.andCondition;
                 if (condition == null || condition.getBooleanValue(session)) {
-                    w.merge(session, deltaChangeCollector, deltaChangeCollectionMode);
-                    return 1;
+                    return w;
                 }
             }
         }
-        return 0;
+        return null;
+    }
+
+    private int merge(When w, ResultTarget deltaChangeCollector, ResultOption deltaChangeCollectionMode) {
+        if (w == null) {
+            return 0;
+        }
+        w.merge(session, deltaChangeCollector, deltaChangeCollectionMode);
+        return 1;
+    }
+
+    private void checkNotMatchedAgainstAffected() {
+        if (affectedTargetRowsBefore.isEmpty()) {
+            return;
+        }
+        Row backup = targetTableFilter.get();
+        try {
+            for (Row affected : affectedTargetRowsBefore) {
+                targetTableFilter.set(affected);
+                if (onCondition.getBooleanValue(session)) {
+                    throw DbException.get(ErrorCode.DUPLICATE_KEY_1,
+                            "Merge using ON column expression, " +
+                            "duplicate _ROWID_ target record already processed:_ROWID_="
+                                    + affected.getKey() + ":in:"
+                                    + targetTableFilter.getTable());
+                }
+            }
+        } finally {
+            targetTableFilter.set(backup);
+        }
     }
 
     private int evaluateTriggerMasks() {
@@ -176,22 +216,18 @@ public final class MergeUsing extends DataChangeStatement {
     }
 
     @Override
-    public String getPlanSQL(int sqlFlags) {
-        StringBuilder builder = new StringBuilder("MERGE INTO ");
-        targetTableFilter.getPlanSQL(builder, false, sqlFlags);
+    public StringBuilder getPlanSQL(StringBuilder builder, int sqlFlags) {
+        targetTableFilter.getPlanSQL(builder.append("MERGE INTO "), false, sqlFlags);
         sourceTableFilter.getPlanSQL(builder.append('\n').append("USING "), false, sqlFlags);
         onCondition.getSQL(builder.append('\n').append("ON "), sqlFlags);
         for (When w : when) {
             w.getSQL(builder.append('\n'), sqlFlags);
         }
-        return builder.toString();
+        return builder;
     }
 
     @Override
     void doPrepare() {
-        onCondition.addFilterConditions(sourceTableFilter);
-        onCondition.addFilterConditions(targetTableFilter);
-
         onCondition.mapColumns(sourceTableFilter, 0, Expression.MAP_INITIAL);
         onCondition.mapColumns(targetTableFilter, 0, Expression.MAP_INITIAL);
 
@@ -201,7 +237,8 @@ public final class MergeUsing extends DataChangeStatement {
 
         TableFilter[] filters = new TableFilter[] { sourceTableFilter, targetTableFilter };
         sourceTableFilter.addJoin(targetTableFilter, true, onCondition);
-        PlanItem item = sourceTableFilter.getBestPlanItem(session, filters, 0, new AllColumnsForPlan(filters));
+        PlanItem item = sourceTableFilter.getBestPlanItem(session, filters, 0, new AllColumnsForPlan(filters),
+                /* isSelectCommand */ false);
         sourceTableFilter.setPlanItem(item);
         sourceTableFilter.prepare();
 
@@ -522,7 +559,7 @@ public final class MergeUsing extends DataChangeStatement {
             TableFilter targetTableFilter = MergeUsing.this.targetTableFilter,
                     sourceTableFilter = MergeUsing.this.sourceTableFilter;
             if (columns == null) {
-                columns = targetTableFilter.getTable().getColumns();
+                columns = targetTableFilter.getTable().getVisibleColumns();
             }
             if (values.length != columns.length) {
                 throw DbException.get(ErrorCode.COLUMN_COUNT_DOES_NOT_MATCH);

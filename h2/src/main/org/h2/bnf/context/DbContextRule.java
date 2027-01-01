@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -28,6 +28,7 @@ public class DbContextRule implements Rule {
     public static final int COLUMN = 0, TABLE = 1, TABLE_ALIAS = 2;
     public static final int NEW_TABLE_ALIAS = 3;
     public static final int COLUMN_ALIAS = 4, SCHEMA = 5, PROCEDURE = 6;
+    public static final int QUERY_NAME = 7;
 
     private final DbContents contents;
     private final int type;
@@ -69,21 +70,28 @@ public class DbContextRule implements Rule {
 
     @Override
     public boolean autoComplete(Sentence sentence) {
-        String query = sentence.getQuery(), s = query;
-        String up = sentence.getQueryUpper();
+        final String query = sentence.getQuery();
+        String s = query;
         switch (type) {
         case SCHEMA: {
             DbSchema[] schemas = contents.getSchemas();
             String best = null;
             DbSchema bestSchema = null;
             for (DbSchema schema: schemas) {
-                String name = StringUtils.toUpperEnglish(schema.name);
-                if (up.startsWith(name)) {
+                String name = schema.name;
+                String quotedName = StringUtils.quoteIdentifier(name);
+                if (StringUtils.startsWithIgnoringCase(query, name)) {
                     if (best == null || name.length() > best.length()) {
                         best = name;
                         bestSchema = schema;
                     }
-                } else if (s.length() == 0 || name.startsWith(up)) {
+                } else if (StringUtils.startsWith(query, quotedName)) {
+                    if (best == null || name.length() > best.length()) {
+                        best = quotedName;
+                        bestSchema = schema;
+                    }
+                } else if (s.isEmpty() || StringUtils.startsWithIgnoringCase(name, query)
+                        || StringUtils.startsWithIgnoringCase(quotedName, query)) {
                     if (s.length() < name.length()) {
                         sentence.add(name, name.substring(s.length()), type);
                         sentence.add(schema.quotedName + ".",
@@ -107,18 +115,17 @@ public class DbContextRule implements Rule {
             String best = null;
             DbTableOrView bestTable = null;
             for (DbTableOrView table : tables) {
-                String compare = up;
-                String name = StringUtils.toUpperEnglish(table.getName());
-                if (table.getQuotedName().length() > name.length()) {
-                    name = table.getQuotedName();
-                    compare = query;
-                }
-                if (compare.startsWith(name)) {
+                String name = table.getName();
+                String quotedName = StringUtils.quoteIdentifier(name);
+
+                if (StringUtils.startsWithIgnoringCase(query, name)
+                        || StringUtils.startsWithIgnoringCase("\"" + query, quotedName)) {
                     if (best == null || name.length() > best.length()) {
                         best = name;
                         bestTable = table;
                     }
-                } else if (s.length() == 0 || name.startsWith(compare)) {
+                } else if (s.isEmpty() || StringUtils.startsWithIgnoringCase(name, query)
+                        || StringUtils.startsWithIgnoringCase(quotedName, query)) {
                     if (s.length() < name.length()) {
                         sentence.add(table.getQuotedName(),
                                 table.getQuotedName().substring(s.length()),
@@ -126,10 +133,47 @@ public class DbContextRule implements Rule {
                     }
                 }
             }
+            HashSet<String> queryNames = sentence.getQueryNames();
+            if (queryNames != null) {
+                for (String name : queryNames) {
+                    if (StringUtils.startsWithIgnoringCase(query, name)) {
+                        if (best == null || name.length() > best.length()) {
+                            best = name;
+                            bestTable = null;
+                        }
+                    } else if (s.isEmpty() || StringUtils.startsWithIgnoringCase(name, query)) {
+                        if (s.length() < name.length()) {
+                            sentence.add(name, name.substring(s.length()), Sentence.CONTEXT);
+                        }
+                    }
+                }
+            }
             if (best != null) {
                 sentence.setLastMatchedTable(bestTable);
-                sentence.addTable(bestTable);
+                if (bestTable != null) {
+                    sentence.addTable(bestTable);
+                }
                 s = s.substring(best.length());
+            } else {
+                // The table is not known: a common table expression without
+                // context information, or a table that will be created by
+                // this statement. Accept a plain identifier, otherwise
+                // auto-completion of the following part of the statement
+                // is not possible at all.
+                s = matchIdentifier(sentence);
+            }
+            break;
+        }
+        case QUERY_NAME: {
+            String up = sentence.getQueryUpper();
+            int i = identifierLength(up);
+            if (i > 0) {
+                String name = up.substring(0, i);
+                if (!ParserUtil.isKeyword(name, false)) {
+                    sentence.addQueryName(name);
+                    sentence.setLastMatchedTable(null);
+                    s = s.substring(i);
+                }
             }
             break;
         }
@@ -144,16 +188,14 @@ public class DbContextRule implements Rule {
             if (query.indexOf(' ') < 0) {
                 break;
             }
-            for (; i < up.length(); i++) {
-                char ch = up.charAt(i);
-                if (ch != '_' && !Character.isLetterOrDigit(ch)) {
-                    break;
-                }
-            }
-            if (i == 0) {
+            int l = query.length(), cp;
+            if (!Character.isJavaIdentifierStart(cp = query.codePointAt(i)) || cp == '$') {
                 break;
             }
-            String alias = up.substring(0, i);
+            while ((i += Character.charCount(cp)) < l && Character.isJavaIdentifierPart(cp = query.codePointAt(i))) {
+                //
+            }
+            String alias = query.substring(0, i);
             if (ParserUtil.isKeyword(alias, false)) {
                 break;
             }
@@ -166,17 +208,17 @@ public class DbContextRule implements Rule {
             DbTableOrView last = sentence.getLastMatchedTable();
             if (last != null && last.getColumns() != null) {
                 for (DbColumn column : last.getColumns()) {
-                    String compare = up;
-                    String name = StringUtils.toUpperEnglish(column.getName());
+                    String compare = query;
+                    String name = column.getName();
                     if (column.getQuotedName().length() > name.length()) {
                         name = column.getQuotedName();
                         compare = query;
                     }
-                    if (compare.startsWith(name) && testColumnType(column)) {
+                    if (StringUtils.startsWithIgnoringCase(compare, name) && testColumnType(column)) {
                         String b = s.substring(name.length());
                         if (best == null || b.length() < best.length()) {
                             best = b;
-                        } else if (s.length() == 0 || name.startsWith(compare)) {
+                        } else if (s.isEmpty() || StringUtils.startsWithIgnoringCase(name, compare)) {
                             if (s.length() < name.length()) {
                                 sentence.add(column.getName(),
                                         column.getName().substring(s.length()),
@@ -195,15 +237,14 @@ public class DbContextRule implements Rule {
                         continue;
                     }
                     for (DbColumn column : table.getColumns()) {
-                        String name = StringUtils.toUpperEnglish(column
-                                .getName());
+                        String name = column.getName();
                         if (testColumnType(column)) {
-                            if (up.startsWith(name)) {
+                            if (StringUtils.startsWithIgnoringCase(query, name)) {
                                 String b = s.substring(name.length());
                                 if (best == null || b.length() < best.length()) {
                                     best = b;
                                 }
-                            } else if (s.length() == 0 || name.startsWith(up)) {
+                            } else if (s.isEmpty() || StringUtils.startsWithIgnoringCase(name, query)) {
                                 if (s.length() < name.length()) {
                                     sentence.add(column.getName(),
                                             column.getName().substring(s.length()),
@@ -216,6 +257,12 @@ public class DbContextRule implements Rule {
             }
             if (best != null) {
                 s = best;
+            } else if (columnType == null) {
+                // The column is not known, for example a column of a common
+                // table expression. Accept a plain identifier, otherwise
+                // auto-completion of the following part of the statement is
+                // not possible at all.
+                s = matchIdentifier(sentence);
             }
             break;
         }
@@ -298,6 +345,48 @@ public class DbContextRule implements Rule {
         }
     }
 
+    private static int identifierLength(String up) {
+        int i = 0;
+        for (int l = up.length(); i < l; i++) {
+            char ch = up.charAt(i);
+            if (ch != '_' && !Character.isLetterOrDigit(ch)) {
+                break;
+            }
+        }
+        return i;
+    }
+
+    private static String matchIdentifier(Sentence sentence) {
+        String s = sentence.getQuery();
+        String up = sentence.getQueryUpper();
+        if (!s.isEmpty() && s.charAt(0) == '"') {
+            // quoted identifier
+            int end = s.indexOf('"', 1);
+            if (end > 1) {
+                return s.substring(end + 1);
+            }
+            return s;
+        }
+        int i = identifierLength(up);
+        if (i == 0 || i == up.length()
+                || ParserUtil.isKeyword(up.substring(0, i), false)) {
+            // no identifier, or the identifier extends to the end of the
+            // query and may still be typed: let other rules suggest
+            // the following tokens
+            return s;
+        }
+        int j = i;
+        while (j < up.length() && Character.isWhitespace(up.charAt(j))) {
+            j++;
+        }
+        if (j < up.length() && up.charAt(j) == '(') {
+            // looks like a function or procedure call:
+            // let the function rules match it
+            return s;
+        }
+        return s.substring(i);
+    }
+
     private static String autoCompleteTableAlias(Sentence sentence,
             boolean newAlias) {
         String s = sentence.getQuery();
@@ -326,7 +415,7 @@ public class DbContextRule implements Rule {
                 return s;
             }
             s = s.substring(alias.length());
-            if (s.length() == 0) {
+            if (s.isEmpty()) {
                 sentence.add(alias + ".", ".", Sentence.CONTEXT);
             }
             return s;
@@ -341,7 +430,7 @@ public class DbContextRule implements Rule {
                         (best == null || tableName.length() > best.length())) {
                     sentence.setLastMatchedTable(table);
                     best = tableName;
-                } else if (s.length() == 0 || tableName.startsWith(alias)) {
+                } else if (s.isEmpty() || tableName.startsWith(alias)) {
                     sentence.add(tableName + ".",
                             tableName.substring(s.length()) + ".",
                             Sentence.CONTEXT);
@@ -349,7 +438,7 @@ public class DbContextRule implements Rule {
             }
             if (best != null) {
                 s = s.substring(best.length());
-                if (s.length() == 0) {
+                if (s.isEmpty()) {
                     sentence.add(alias + ".", ".", Sentence.CONTEXT);
                 }
                 return s;

@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -14,13 +14,14 @@ import org.h2.expression.Parameter;
 import org.h2.expression.ParameterInterface;
 import org.h2.result.ResultInterface;
 import org.h2.result.ResultWithGeneratedKeys;
+import org.h2.table.Table;
 
 /**
  * Represents a list of SQL statements.
  */
 class CommandList extends Command {
 
-    private CommandContainer command;
+    private final CommandContainer command;
     private final ArrayList<Prepared> commands;
     private final ArrayList<Parameter> parameters;
     private String remaining;
@@ -42,20 +43,20 @@ class CommandList extends Command {
 
     private void executeRemaining() {
         for (Prepared prepared : commands) {
-            prepared.prepare();
+            CommandContainer commandContainer = new CommandContainer(session, prepared.getSQL(), prepared);
             if (prepared.isQuery()) {
-                prepared.query(0);
+                commandContainer.executeQuery(0, -1, false);
             } else {
-                prepared.update();
+                commandContainer.executeUpdate(null);
             }
         }
         if (remaining != null) {
             remainingCommand = session.prepareLocal(remaining);
             remaining = null;
             if (remainingCommand.isQuery()) {
-                remainingCommand.query(0);
+                remainingCommand.executeQuery(0, -1, false);
             } else {
-                remainingCommand.update(null);
+                remainingCommand.executeUpdate(null);
             }
         }
     }
@@ -75,13 +76,10 @@ class CommandList extends Command {
     }
 
     @Override
-    public void stop() {
-        command.stop();
-        for (Prepared prepared : commands) {
-            CommandContainer.clearCTE(session, prepared);
-        }
+    public void stop(boolean commitIfAutoCommit) {
+        command.stop(commitIfAutoCommit);
         if (remainingCommand != null) {
-            remainingCommand.stop();
+            remainingCommand.stop(commitIfAutoCommit);
         }
     }
 
@@ -117,6 +115,12 @@ class CommandList extends Command {
             prepared.collectDependencies(dependencies);
         }
         return dependencies;
+    }
+
+    public void invalidateCachedResult(Table reason) {
+        for (Prepared prepared : commands) {
+            prepared.invalidateCachedResult(reason);
+        }
     }
 
     @Override

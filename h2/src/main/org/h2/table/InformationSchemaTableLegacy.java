@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -16,7 +16,6 @@ import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashSet;
 import java.util.Locale;
-import java.util.Map;
 
 import org.h2.command.Command;
 import org.h2.command.ParserBase;
@@ -24,7 +23,6 @@ import org.h2.command.dml.Help;
 import org.h2.constraint.Constraint;
 import org.h2.constraint.Constraint.Type;
 import org.h2.constraint.ConstraintActionType;
-import org.h2.constraint.ConstraintCheck;
 import org.h2.constraint.ConstraintDomain;
 import org.h2.constraint.ConstraintReferential;
 import org.h2.constraint.ConstraintUnique;
@@ -138,6 +136,8 @@ public final class InformationSchemaTableLegacy extends MetaTable {
         super(schema, id, type);
         Column[] cols;
         String indexColumnName = null;
+        // the generator uses the value of the index column to find the objects instead of walking all of them
+        boolean indexLookup = false;
         switch (type) {
         case TABLES:
             setMetaTableName("TABLES");
@@ -157,6 +157,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                     column("ROW_COUNT_ESTIMATE", TypeInfo.TYPE_BIGINT), //
             };
             indexColumnName = "TABLE_NAME";
+            indexLookup = true;
             break;
         case COLUMNS:
             setMetaTableName("COLUMNS");
@@ -199,6 +200,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                     column("CHECK_CONSTRAINT"), //
             };
             indexColumnName = "TABLE_NAME";
+            indexLookup = true;
             break;
         case INDEXES:
             setMetaTableName("INDEXES");
@@ -226,6 +228,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                     column("INDEX_CLASS"), //
             };
             indexColumnName = "TABLE_NAME";
+            indexLookup = true;
             break;
         case TABLE_TYPES:
             setMetaTableName("TABLE_TYPES");
@@ -434,6 +437,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                     column("ID", TypeInfo.TYPE_INTEGER), //
             };
             indexColumnName = "TABLE_NAME";
+            indexLookup = true;
             break;
         case IN_DOUBT:
             setMetaTableName("IN_DOUBT");
@@ -714,8 +718,9 @@ public final class InformationSchemaTableLegacy extends MetaTable {
             indexColumn = getColumn(database.sysIdentifier(indexColumnName)).getColumnId();
             IndexColumn[] indexCols = IndexColumn.wrap(
                     new Column[] { cols[indexColumn] });
-            metaIndex = new MetaIndex(this, indexCols, false);
+            metaIndex = new MetaIndex(this, indexCols, false, indexLookup);
         }
+        setIndexes();
     }
 
     private static String replaceNullWithEmpty(String s) {
@@ -724,30 +729,15 @@ public final class InformationSchemaTableLegacy extends MetaTable {
 
     @Override
     public ArrayList<Row> generateRows(SessionLocal session, SearchRow first, SearchRow last) {
-        Value indexFrom = null, indexTo = null;
-
-        if (indexColumn >= 0) {
-            if (first != null) {
-                indexFrom = first.getValue(indexColumn);
-            }
-            if (last != null) {
-                indexTo = last.getValue(indexColumn);
-            }
-        }
+        Value indexFrom = indexColumn >= 0 && first != null ? first.getValue(indexColumn) : null;
+        Value indexTo = indexColumn >= 0 && last != null ? last.getValue(indexColumn) : null;
 
         ArrayList<Row> rows = Utils.newSmallArrayList();
         String catalog = database.getShortName();
         boolean admin = session.getUser().isAdmin();
         switch (type) {
         case TABLES: {
-            for (Table table : getAllTables(session)) {
-                String tableName = table.getName();
-                if (!checkIndex(session, tableName, indexFrom, indexTo)) {
-                    continue;
-                }
-                if (hideTable(table, session)) {
-                    continue;
-                }
+            getAllTables(session, indexFrom, indexTo).forEach(table -> {
                 String storageType;
                 if (table.isTemporary()) {
                     if (table.isGlobalTemporary()) {
@@ -773,7 +763,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                         // TABLE_SCHEMA
                         table.getSchema().getName(),
                         // TABLE_NAME
-                        tableName,
+                        table.getName(),
                         // TABLE_TYPE
                         table.getTableType().toString(),
                         // STORAGE_TYPE
@@ -793,30 +783,11 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                         // ROW_COUNT_ESTIMATE
                         ValueBigint.get(table.getRowCountApproximation(session))
                 );
-            }
+            });
             break;
         }
         case COLUMNS: {
-            // reduce the number of tables to scan - makes some metadata queries
-            // 10x faster
-            final ArrayList<Table> tablesToList;
-            if (indexFrom != null && indexFrom.equals(indexTo)) {
-                String tableName = indexFrom.getString();
-                if (tableName == null) {
-                    break;
-                }
-                tablesToList = getTablesByName(session, tableName);
-            } else {
-                tablesToList = getAllTables(session);
-            }
-            for (Table table : tablesToList) {
-                String tableName = table.getName();
-                if (!checkIndex(session, tableName, indexFrom, indexTo)) {
-                    continue;
-                }
-                if (hideTable(table, session)) {
-                    continue;
-                }
+            getAllTables(session, indexFrom, indexTo).forEach(table -> {
                 Column[] cols = table.getColumns();
                 String collation = database.getCompareMode().getName();
                 for (int j = 0; j < cols.length; j++) {
@@ -853,7 +824,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                             // TABLE_SCHEMA
                             table.getSchema().getName(),
                             // TABLE_NAME
-                            tableName,
+                            table.getName(),
                             // COLUMN_NAME
                             c.getName(),
                             // ORDINAL_POSITION
@@ -920,40 +891,18 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                             null
                     );
                 }
-            }
+            });
             break;
         }
         case INDEXES: {
-            // reduce the number of tables to scan - makes some metadata queries
-            // 10x faster
-            final ArrayList<Table> tablesToList;
-            if (indexFrom != null && indexFrom.equals(indexTo)) {
-                String tableName = indexFrom.getString();
-                if (tableName == null) {
-                    break;
-                }
-                tablesToList = getTablesByName(session, tableName);
-            } else {
-                tablesToList = getAllTables(session);
-            }
-            for (Table table : tablesToList) {
-                String tableName = table.getName();
-                if (!checkIndex(session, tableName, indexFrom, indexTo)) {
-                    continue;
-                }
-                if (hideTable(table, session)) {
-                    continue;
-                }
-                ArrayList<Index> indexes = table.getIndexes();
-                ArrayList<Constraint> constraints = table.getConstraints();
-                for (int j = 0; indexes != null && j < indexes.size(); j++) {
-                    Index index = indexes.get(j);
+            getAllTables(session, indexFrom, indexTo).forEach(table -> {
+                Iterable<Constraint> constraints = table.getConstraints();
+                for (Index index : table.getIndexes()) {
                     if (index.getCreateSQL() == null) {
                         continue;
                     }
                     String constraintName = null;
-                    for (int k = 0; constraints != null && k < constraints.size(); k++) {
-                        Constraint constraint = constraints.get(k);
+                    for (Constraint constraint : constraints) {
                         if (constraint.usesIndex(index)) {
                             if (index.getIndexType().isPrimaryKey()) {
                                 if (constraint.getConstraintType() == Constraint.Type.PRIMARY_KEY) {
@@ -977,7 +926,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                                 // TABLE_SCHEMA
                                 table.getSchema().getName(),
                                 // TABLE_NAME
-                                tableName,
+                                table.getName(),
                                 // NON_UNIQUE
                                 ValueBoolean.get(k >= uniqueColumnCount),
                                 // INDEX_NAME
@@ -1017,7 +966,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                             );
                     }
                 }
-            }
+            });
             break;
         }
         case TABLE_TYPES: {
@@ -1095,10 +1044,6 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                     add(session, rows, "property." + s, Utils.getProperty(s, ""));
                 }
             }
-            add(session, rows, "DEFAULT_NULL_ORDERING", database.getDefaultNullOrdering().name());
-            add(session, rows, "EXCLUSIVE", database.getExclusiveSession() == null ?
-                    "FALSE" : "TRUE");
-            add(session, rows, "MODE", database.getMode().getName());
             add(session, rows, "QUERY_TIMEOUT", Integer.toString(session.getQueryTimeout()));
             add(session, rows, "TIME ZONE", session.currentTimeZone().getId());
             add(session, rows, "TRUNCATE_LARGE_LENGTH", session.isTruncateLargeLength() ? "TRUE" : "FALSE");
@@ -1108,12 +1053,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
             if (nonKeywords != null) {
                 add(session, rows, "NON_KEYWORDS", ParserBase.formatNonKeywords(nonKeywords));
             }
-            add(session, rows, "RETENTION_TIME", Integer.toString(database.getRetentionTime()));
-            // database settings
-            for (Map.Entry<String, String> entry : database.getSettings().getSortedSettings()) {
-                add(session, rows, entry.getKey(), entry.getValue());
-            }
-            database.getStore().getMvStore().populateInfo((name, value) -> add(session, rows, name, value));
+            database.populateInfo((name, value) -> add(session, rows, name, value));
             break;
         }
         case HELP: {
@@ -1363,7 +1303,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                                     // ID
                                     ValueInteger.get(alias.getId()),
                                     // SOURCE
-                                    alias.getSource()
+                                    admin ? alias.getSource() : null
                                     // when adding more columns, see also below
                             );
                         }
@@ -1539,11 +1479,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                     continue;
                 }
                 Table table = (Table) object;
-                if (hideTable(table, session)) {
-                    continue;
-                }
-                String tableName = table.getName();
-                if (!checkIndex(session, tableName, indexFrom, indexTo)) {
+                if (!checkIndex(session, table.getName(), indexFrom, indexTo)) {
                     continue;
                 }
                 addPrivileges(session, rows, r.getGrantee(), catalog, table, null, r.getRightMask());
@@ -1557,11 +1493,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                     continue;
                 }
                 Table table = (Table) object;
-                if (hideTable(table, session)) {
-                    continue;
-                }
-                String tableName = table.getName();
-                if (!checkIndex(session, tableName, indexFrom, indexTo)) {
+                if (!checkIndex(session, table.getName(), indexFrom, indexTo)) {
                     continue;
                 }
                 DbObject grantee = r.getGrantee();
@@ -1584,37 +1516,28 @@ public final class InformationSchemaTableLegacy extends MetaTable {
             break;
         }
         case VIEWS: {
-            for (Table table : getAllTables(session)) {
-                if (table.getTableType() != TableType.VIEW) {
-                    continue;
-                }
-                String tableName = table.getName();
-                if (!checkIndex(session, tableName, indexFrom, indexTo)) {
-                    continue;
-                }
-                TableView view = (TableView) table;
+            getAllTables(session, indexFrom, indexTo).filter(Table::isView).forEach(table ->
                 add(session,
-                        rows,
-                        // TABLE_CATALOG
-                        catalog,
-                        // TABLE_SCHEMA
-                        table.getSchema().getName(),
-                        // TABLE_NAME
-                        tableName,
-                        // VIEW_DEFINITION
-                        table.getCreateSQL(),
-                        // CHECK_OPTION
-                        "NONE",
-                        // IS_UPDATABLE
-                        "NO",
-                        // STATUS
-                        view.isInvalid() ? "INVALID" : "VALID",
-                        // REMARKS
-                        replaceNullWithEmpty(view.getComment()),
-                        // ID
-                        ValueInteger.get(view.getId())
-                );
-            }
+                    rows,
+                    // TABLE_CATALOG
+                    catalog,
+                    // TABLE_SCHEMA
+                    table.getSchema().getName(),
+                    // TABLE_NAME
+                    table.getName(),
+                    // VIEW_DEFINITION
+                    table.getCreateSQL(),
+                    // CHECK_OPTION
+                    "NONE",
+                    // IS_UPDATABLE
+                    "NO",
+                    // STATUS
+                    table instanceof TableView && ((TableView) table).isInvalid() ? "INVALID" : "VALID",
+                    // REMARKS
+                    replaceNullWithEmpty(table.getComment()),
+                    // ID
+                    ValueInteger.get(table.getId())
+            ));
             break;
         }
         case IN_DOUBT: {
@@ -1632,129 +1555,112 @@ public final class InformationSchemaTableLegacy extends MetaTable {
             break;
         }
         case CROSS_REFERENCES: {
-            for (SchemaObject obj : getAllSchemaObjects(
-                    DbObject.CONSTRAINT)) {
-                Constraint constraint = (Constraint) obj;
-                if (constraint.getConstraintType() != Constraint.Type.REFERENTIAL) {
-                    continue;
-                }
-                ConstraintReferential ref = (ConstraintReferential) constraint;
-                IndexColumn[] cols = ref.getColumns();
-                IndexColumn[] refCols = ref.getRefColumns();
-                Table tab = ref.getTable();
-                Table refTab = ref.getRefTable();
-                String tableName = refTab.getName();
-                if (!checkIndex(session, tableName, indexFrom, indexTo)) {
-                    continue;
-                }
-                ValueSmallint update = ValueSmallint.get(getRefAction(ref.getUpdateAction()));
-                ValueSmallint delete = ValueSmallint.get(getRefAction(ref.getDeleteAction()));
-                for (int j = 0; j < cols.length; j++) {
-                    add(session,
-                            rows,
-                            // PKTABLE_CATALOG
-                            catalog,
-                            // PKTABLE_SCHEMA
-                            refTab.getSchema().getName(),
-                            // PKTABLE_NAME
-                            refTab.getName(),
-                            // PKCOLUMN_NAME
-                            refCols[j].column.getName(),
-                            // FKTABLE_CATALOG
-                            catalog,
-                            // FKTABLE_SCHEMA
-                            tab.getSchema().getName(),
-                            // FKTABLE_NAME
-                            tab.getName(),
-                            // FKCOLUMN_NAME
-                            cols[j].column.getName(),
-                            // ORDINAL_POSITION
-                            ValueSmallint.get((short) (j + 1)),
-                            // UPDATE_RULE
-                            update,
-                            // DELETE_RULE
-                            delete,
-                            // FK_NAME
-                            ref.getName(),
-                            // PK_NAME
-                            ref.getReferencedConstraint().getName(),
-                            // DEFERRABILITY
-                            ValueSmallint.get((short) DatabaseMetaData.importedKeyNotDeferrable)
-                    );
-                }
-            }
+            getAllConstraints(session).filter(constraint -> constraint.getConstraintType() == Type.REFERENTIAL
+                    && checkIndex(session, constraint.getName(), indexFrom, indexTo)).forEach(constraint -> {
+                        ConstraintReferential ref = (ConstraintReferential) constraint;
+                        IndexColumn[] cols = ref.getColumns();
+                        IndexColumn[] refCols = ref.getRefColumns();
+                        Table tab = ref.getTable();
+                        Table refTab = ref.getRefTable();
+                        ValueSmallint update = ValueSmallint.get(getRefAction(ref.getUpdateAction()));
+                        ValueSmallint delete = ValueSmallint.get(getRefAction(ref.getDeleteAction()));
+                        for (int j = 0; j < cols.length; j++) {
+                            add(session, rows,
+                                    // PKTABLE_CATALOG
+                                    catalog,
+                                    // PKTABLE_SCHEMA
+                                    refTab.getSchema().getName(),
+                                    // PKTABLE_NAME
+                                    refTab.getName(),
+                                    // PKCOLUMN_NAME
+                                    refCols[j].column.getName(),
+                                    // FKTABLE_CATALOG
+                                    catalog,
+                                    // FKTABLE_SCHEMA
+                                    tab.getSchema().getName(),
+                                    // FKTABLE_NAME
+                                    tab.getName(),
+                                    // FKCOLUMN_NAME
+                                    cols[j].column.getName(),
+                                    // ORDINAL_POSITION
+                                    ValueSmallint.get((short) (j + 1)),
+                                    // UPDATE_RULE
+                                    update,
+                                    // DELETE_RULE
+                                    delete,
+                                    // FK_NAME
+                                    ref.getName(),
+                                    // PK_NAME
+                                    ref.getReferencedConstraint().getName(),
+                                    // DEFERRABILITY
+                                    ValueSmallint.get((short) DatabaseMetaData.importedKeyNotDeferrable));
+                        }
+                    });
             break;
         }
         case CONSTRAINTS: {
-            for (SchemaObject obj : getAllSchemaObjects(
-                    DbObject.CONSTRAINT)) {
-                Constraint constraint = (Constraint) obj;
-                Constraint.Type constraintType = constraint.getConstraintType();
-                String checkExpression = null;
-                IndexColumn[] indexColumns = null;
-                Table table = constraint.getTable();
-                if (hideTable(table, session)) {
-                    continue;
-                }
-                Index index = constraint.getIndex();
-                String uniqueIndexName = null;
-                if (index != null) {
-                    uniqueIndexName = index.getName();
-                }
-                String tableName = table.getName();
-                if (!checkIndex(session, tableName, indexFrom, indexTo)) {
-                    continue;
-                }
-                if (constraintType == Constraint.Type.CHECK) {
-                    checkExpression = constraint.getExpression().getSQL(HasSQL.DEFAULT_SQL_FLAGS);
-                } else if (constraintType == Constraint.Type.UNIQUE ||
-                        constraintType == Constraint.Type.PRIMARY_KEY) {
-                    indexColumns = ((ConstraintUnique) constraint).getColumns();
-                } else if (constraintType == Constraint.Type.REFERENTIAL) {
-                    indexColumns = ((ConstraintReferential) constraint).getColumns();
-                }
-                String columnList = null;
-                if (indexColumns != null) {
-                    StringBuilder builder = new StringBuilder();
-                    for (int i = 0, length = indexColumns.length; i < length; i++) {
-                        if (i > 0) {
-                            builder.append(',');
+            getAllConstraints(session)
+                    .filter(constraint -> constraint.getConstraintType() != Constraint.Type.DOMAIN
+                            && checkIndex(session, constraint.getTable().getName(), indexFrom, indexTo))
+                    .forEach(constraint -> {
+                        Constraint.Type constraintType = constraint.getConstraintType();
+                        String checkExpression = null;
+                        IndexColumn[] indexColumns = null;
+                        Table table = constraint.getTable();
+                        Index index = constraint.getIndex();
+                        String uniqueIndexName = null;
+                        if (index != null) {
+                            uniqueIndexName = index.getName();
                         }
-                        builder.append(indexColumns[i].column.getName());
-                    }
-                    columnList = builder.toString();
-                }
-                add(session,
-                        rows,
-                        // CONSTRAINT_CATALOG
-                        catalog,
-                        // CONSTRAINT_SCHEMA
-                        constraint.getSchema().getName(),
-                        // CONSTRAINT_NAME
-                        constraint.getName(),
-                        // CONSTRAINT_TYPE
-                        constraintType == Constraint.Type.PRIMARY_KEY ?
-                                constraintType.getSqlName() : constraintType.name(),
-                        // TABLE_CATALOG
-                        catalog,
-                        // TABLE_SCHEMA
-                        table.getSchema().getName(),
-                        // TABLE_NAME
-                        tableName,
-                        // UNIQUE_INDEX_NAME
-                        uniqueIndexName,
-                        // CHECK_EXPRESSION
-                        checkExpression,
-                        // COLUMN_LIST
-                        columnList,
-                        // REMARKS
-                        replaceNullWithEmpty(constraint.getComment()),
-                        // SQL
-                        constraint.getCreateSQL(),
-                        // ID
-                        ValueInteger.get(constraint.getId())
-                    );
-            }
+                        if (constraintType == Constraint.Type.CHECK) {
+                            checkExpression = constraint.getExpression().getSQL(HasSQL.DEFAULT_SQL_FLAGS);
+                        } else if (constraintType.isUnique()) {
+                            indexColumns = ((ConstraintUnique) constraint).getColumns();
+                        } else if (constraintType == Constraint.Type.REFERENTIAL) {
+                            indexColumns = ((ConstraintReferential) constraint).getColumns();
+                        }
+                        String columnList = null;
+                        if (indexColumns != null) {
+                            StringBuilder builder = new StringBuilder();
+                            for (int i = 0, length = indexColumns.length; i < length; i++) {
+                                if (i > 0) {
+                                    builder.append(',');
+                                }
+                                builder.append(indexColumns[i].column.getName());
+                            }
+                            columnList = builder.toString();
+                        }
+                        add(session,
+                                rows,
+                                // CONSTRAINT_CATALOG
+                                catalog,
+                                // CONSTRAINT_SCHEMA
+                                constraint.getSchema().getName(),
+                                // CONSTRAINT_NAME
+                                constraint.getName(),
+                                // CONSTRAINT_TYPE
+                                constraintType == Constraint.Type.PRIMARY_KEY ?
+                                        constraintType.getSqlName() : constraintType.name(),
+                                // TABLE_CATALOG
+                                catalog,
+                                // TABLE_SCHEMA
+                                table.getSchema().getName(),
+                                // TABLE_NAME
+                                table.getName(),
+                                // UNIQUE_INDEX_NAME
+                                uniqueIndexName,
+                                // CHECK_EXPRESSION
+                                checkExpression,
+                                // COLUMN_LIST
+                                columnList,
+                                // REMARKS
+                                replaceNullWithEmpty(constraint.getComment()),
+                                // SQL
+                                constraint.getCreateSQL(),
+                                // ID
+                                ValueInteger.get(constraint.getId())
+                            );
+                    });
             break;
         }
         case CONSTANTS: {
@@ -1863,7 +1769,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                         // REMARKS
                         replaceNullWithEmpty(trigger.getComment()),
                         // SQL
-                        trigger.getCreateSQL(),
+                        admin ? trigger.getCreateSQL() : null,
                         // ID
                         ValueInteger.get(trigger.getId())
                 );
@@ -1876,12 +1782,17 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                     NetworkConnectionInfo networkConnectionInfo = s.getNetworkConnectionInfo();
                     Command command = s.getCurrentCommand();
                     int blockingSessionId = s.getBlockingSessionId();
+                    User user = s.getUser();
+                    if (user == null) {
+                        // Session was closed concurrently
+                        continue;
+                    }
                     add(session,
                             rows,
                             // ID
                             ValueInteger.get(s.getId()),
                             // USER_NAME
-                            s.getUser().getName(),
+                            user.getName(),
                             // SERVER
                             networkConnectionInfo == null ? null : networkConnectionInfo.getServer(),
                             // CLIENT_ADDR
@@ -1992,6 +1903,9 @@ public final class InformationSchemaTableLegacy extends MetaTable {
             break;
         }
         case QUERY_STATISTICS: {
+            if (!session.getUser().isAdmin()) {
+                break;
+            }
             QueryStatisticsData control = database.getQueryStatisticsData();
             if (control != null) {
                 for (QueryStatisticsData.QueryEntry entry : control.getQueries()) {
@@ -2053,48 +1967,40 @@ public final class InformationSchemaTableLegacy extends MetaTable {
             break;
         }
         case TABLE_CONSTRAINTS: {
-            for (SchemaObject obj : getAllSchemaObjects(DbObject.CONSTRAINT)) {
-                Constraint constraint = (Constraint) obj;
-                Constraint.Type constraintType = constraint.getConstraintType();
-                if (constraintType == Constraint.Type.DOMAIN) {
-                    continue;
-                }
-                Table table = constraint.getTable();
-                if (hideTable(table, session)) {
-                    continue;
-                }
-                String tableName = table.getName();
-                if (!checkIndex(session, tableName, indexFrom, indexTo)) {
-                    continue;
-                }
-                add(session,
-                        rows,
-                        // CONSTRAINT_CATALOG
-                        catalog,
-                        // CONSTRAINT_SCHEMA
-                        constraint.getSchema().getName(),
-                        // CONSTRAINT_NAME
-                        constraint.getName(),
-                        // CONSTRAINT_TYPE
-                        constraintType.getSqlName(),
-                        // TABLE_CATALOG
-                        catalog,
-                        // TABLE_SCHEMA
-                        table.getSchema().getName(),
-                        // TABLE_NAME
-                        tableName,
-                        // IS_DEFERRABLE
-                        "NO",
-                        // INITIALLY_DEFERRED
-                        "NO",
-                        // REMARKS
-                        replaceNullWithEmpty(constraint.getComment()),
-                        // SQL
-                        constraint.getCreateSQL(),
-                        // ID
-                        ValueInteger.get(constraint.getId())
-                );
-            }
+            getAllConstraints(session)
+                    .filter(constraint -> constraint.getConstraintType() != Constraint.Type.DOMAIN
+                            && checkIndex(session, constraint.getTable().getName(), indexFrom, indexTo))
+                    .forEach(constraint -> {
+                        Constraint.Type constraintType = constraint.getConstraintType();
+                        Table table = constraint.getTable();
+                        add(session,
+                                rows,
+                                // CONSTRAINT_CATALOG
+                                catalog,
+                                // CONSTRAINT_SCHEMA
+                                constraint.getSchema().getName(),
+                                // CONSTRAINT_NAME
+                                constraint.getName(),
+                                // CONSTRAINT_TYPE
+                                constraintType.getSqlName(),
+                                // TABLE_CATALOG
+                                catalog,
+                                // TABLE_SCHEMA
+                                table.getSchema().getName(),
+                                // TABLE_NAME
+                                table.getName(),
+                                // IS_DEFERRABLE
+                                "NO",
+                                // INITIALLY_DEFERRED
+                                "NO",
+                                // REMARKS
+                                replaceNullWithEmpty(constraint.getComment()),
+                                // SQL
+                                constraint.getCreateSQL(),
+                                // ID
+                                ValueInteger.get(constraint.getId())
+                        );
+                    });
             break;
         }
         case DOMAIN_CONSTRAINTS: {
@@ -2133,25 +2039,20 @@ public final class InformationSchemaTableLegacy extends MetaTable {
             break;
         }
         case KEY_COLUMN_USAGE: {
-            for (SchemaObject obj : getAllSchemaObjects(DbObject.CONSTRAINT)) {
-                Constraint constraint = (Constraint) obj;
+            getAllConstraints(session).forEach(constraint -> {
                 Constraint.Type constraintType = constraint.getConstraintType();
-                IndexColumn[] indexColumns = null;
-                if (constraintType == Constraint.Type.UNIQUE || constraintType == Constraint.Type.PRIMARY_KEY) {
+                IndexColumn[] indexColumns;
+                if (constraintType.isUnique()) {
                     indexColumns = ((ConstraintUnique) constraint).getColumns();
                 } else if (constraintType == Constraint.Type.REFERENTIAL) {
                     indexColumns = ((ConstraintReferential) constraint).getColumns();
-                }
-                if (indexColumns == null) {
-                    continue;
+                } else {
+                    return;
                 }
                 Table table = constraint.getTable();
-                if (hideTable(table, session)) {
-                    continue;
-                }
                 String tableName = table.getName();
                 if (!checkIndex(session, tableName, indexFrom, indexTo)) {
-                    continue;
+                    return;
                 }
                 ConstraintUnique referenced;
                 if (constraintType == Constraint.Type.REFERENTIAL) {
@@ -2202,82 +2103,62 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                             index != null ? index.getName() : null
                     );
                 }
-            }
+            });
             break;
         }
         case REFERENTIAL_CONSTRAINTS: {
-            for (SchemaObject obj : getAllSchemaObjects(DbObject.CONSTRAINT)) {
-                if (((Constraint) obj).getConstraintType() != Constraint.Type.REFERENTIAL) {
-                    continue;
-                }
-                ConstraintReferential constraint = (ConstraintReferential) obj;
-                Table table = constraint.getTable();
-                if (hideTable(table, session)) {
-                    continue;
-                }
-                ConstraintUnique unique = constraint.getReferencedConstraint();
-                add(session,
-                        rows,
-                        // CONSTRAINT_CATALOG
-                        catalog,
-                        // CONSTRAINT_SCHEMA
-                        constraint.getSchema().getName(),
-                        // CONSTRAINT_NAME
-                        constraint.getName(),
-                        // UNIQUE_CONSTRAINT_CATALOG
-                        catalog,
-                        // UNIQUE_CONSTRAINT_SCHEMA
-                        unique.getSchema().getName(),
-                        // UNIQUE_CONSTRAINT_NAME
-                        unique.getName(),
-                        // MATCH_OPTION
-                        "NONE",
-                        // UPDATE_RULE
-                        constraint.getUpdateAction().getSqlName(),
-                        // DELETE_RULE
-                        constraint.getDeleteAction().getSqlName()
-                );
-            }
+            getAllConstraints(session).filter(constraint -> constraint.getConstraintType() == Type.REFERENTIAL
+                    && checkIndex(session, constraint.getName(), indexFrom, indexTo)).forEach(c -> {
+                        ConstraintReferential constraint = (ConstraintReferential) c;
+                        ConstraintUnique unique = constraint.getReferencedConstraint();
+                        add(session,
+                                rows,
+                                // CONSTRAINT_CATALOG
+                                catalog,
+                                // CONSTRAINT_SCHEMA
+                                constraint.getSchema().getName(),
+                                // CONSTRAINT_NAME
+                                constraint.getName(),
+                                // UNIQUE_CONSTRAINT_CATALOG
+                                catalog,
+                                // UNIQUE_CONSTRAINT_SCHEMA
+                                unique.getSchema().getName(),
+                                // UNIQUE_CONSTRAINT_NAME
+                                unique.getName(),
+                                // MATCH_OPTION
+                                "NONE",
+                                // UPDATE_RULE
+                                constraint.getUpdateAction().getSqlName(),
+                                // DELETE_RULE
+                                constraint.getDeleteAction().getSqlName()
+                        );
+                    });
             break;
         }
         case CHECK_CONSTRAINTS: {
-            for (SchemaObject obj : getAllSchemaObjects(DbObject.CONSTRAINT)) {
-                Constraint constraint = (Constraint) obj;
-                Type constraintType = constraint.getConstraintType();
-                if (constraintType == Constraint.Type.CHECK) {
-                    ConstraintCheck check = (ConstraintCheck) obj;
-                    Table table = check.getTable();
-                    if (hideTable(table, session)) {
-                        continue;
-                    }
-                } else if (constraintType != Constraint.Type.DOMAIN) {
-                    continue;
-                }
-                add(session,
-                        rows,
-                        // CONSTRAINT_CATALOG
-                        catalog,
-                        // CONSTRAINT_SCHEMA
-                        obj.getSchema().getName(),
-                        // CONSTRAINT_NAME
-                        obj.getName(),
-                        // CHECK_CLAUSE
-                        constraint.getExpression().getSQL(DEFAULT_SQL_FLAGS, Expression.WITHOUT_PARENTHESES)
-                );
-            }
+            getAllConstraints(session).filter(constraint -> constraint.getConstraintType().isCheck()
+                    && checkIndex(session, constraint.getName(), indexFrom, indexTo)).forEach(constraint ->
+                        add(session, rows,
+                            // CONSTRAINT_CATALOG
+                            catalog,
+                            // CONSTRAINT_SCHEMA
+                            constraint.getSchema().getName(),
+                            // CONSTRAINT_NAME
+                            constraint.getName(),
+                            // CHECK_CLAUSE
+                            constraint.getExpression().getSQL(DEFAULT_SQL_FLAGS, Expression.WITHOUT_PARENTHESES)));
             break;
         }
         case CONSTRAINT_COLUMN_USAGE: {
-            for (SchemaObject obj : getAllSchemaObjects(DbObject.CONSTRAINT)) {
-                Constraint constraint = (Constraint) obj;
+            getAllConstraints(session).forEach(constraint -> {
                 switch (constraint.getConstraintType()) {
                 case CHECK:
                 case DOMAIN: {
                     HashSet<Column> columns = new HashSet<>();
                     constraint.getExpression().isEverything(ExpressionVisitor.getColumnsVisitor(columns, null));
-                    for (Column column: columns) {
+                    for (Column column : columns) {
                         Table table = column.getTable();
-                        if (checkIndex(session, table.getName(), indexFrom, indexTo) && !hideTable(table, session)) {
+                        if (checkIndex(session, table.getName(), indexFrom, indexTo)) {
                             addConstraintColumnUsage(session, rows, catalog, constraint, column);
                         }
                     }
@@ -2285,7 +2166,7 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                 }
                 case REFERENTIAL: {
                     Table table = constraint.getRefTable();
-                    if (checkIndex(session, table.getName(), indexFrom, indexTo) && !hideTable(table, session)) {
+                    if (checkIndex(session, table.getName(), indexFrom, indexTo)) {
                         for (Column column : constraint.getReferencedColumns(table)) {
                             addConstraintColumnUsage(session, rows, catalog, constraint, column);
                         }
@@ -2295,14 +2176,14 @@ public final class InformationSchemaTableLegacy extends MetaTable {
                 case PRIMARY_KEY:
                 case UNIQUE: {
                     Table table = constraint.getTable();
-                    if (checkIndex(session, table.getName(), indexFrom, indexTo) && !hideTable(table, session)) {
+                    if (checkIndex(session, table.getName(), indexFrom, indexTo)) {
                         for (Column column : constraint.getReferencedColumns(table)) {
                             addConstraintColumnUsage(session, rows, catalog, constraint, column);
                         }
                     }
                 }
                 }
-            }
+            });
             break;
         }
         default:
@@ -2313,6 +2194,8 @@ public final class InformationSchemaTableLegacy extends MetaTable {
 
     private static short getRefAction(ConstraintActionType action) {
         switch (action) {
+        case NO_ACTION:
+            return DatabaseMetaData.importedKeyNoAction;
         case CASCADE:
             return DatabaseMetaData.importedKeyCascade;
         case RESTRICT:
@@ -2421,38 +2304,6 @@ public final class InformationSchemaTableLegacy extends MetaTable {
             schema.getAll(type, list);
         }
         return list;
-    }
-
-    /**
-     * Get all tables of this database, including local temporary tables for the
-     * session.
-     *
-     * @param session the session
-     * @return the array of tables
-     */
-    private ArrayList<Table> getAllTables(SessionLocal session) {
-        ArrayList<Table> tables = new ArrayList<>();
-        for (Schema schema : database.getAllSchemas()) {
-            tables.addAll(schema.getAllTablesAndViews(session));
-        }
-        tables.addAll(session.getLocalTempTables());
-        return tables;
-    }
-
-    private ArrayList<Table> getTablesByName(SessionLocal session, String tableName) {
-        // we expect that at most one table matches, at least in most cases
-        ArrayList<Table> tables = new ArrayList<>(1);
-        for (Schema schema : database.getAllSchemas()) {
-            Table table = schema.getTableOrViewByName(session, tableName);
-            if (table != null) {
-                tables.add(table);
-            }
-        }
-        Table table = session.findLocalTempTable(tableName);
-        if (table != null) {
-            tables.add(table);
-        }
-        return tables;
     }
 
     @Override

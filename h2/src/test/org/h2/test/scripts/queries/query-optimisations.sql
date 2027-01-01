@@ -1,4 +1,4 @@
--- Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+-- Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
 -- and the EPL 1.0 (https://h2database.com/html/license.html).
 -- Initial Developer: H2 Group
 --
@@ -299,4 +299,157 @@ EXPLAIN SELECT * FROM T1 WHERE (A, B) > (1, 2);
 >> SELECT "PUBLIC"."T1"."A", "PUBLIC"."T1"."B" FROM "PUBLIC"."T1" /* PUBLIC.T1_A_B_IDX: A >= 1 */ WHERE ROW ("A", "B") > ROW (1, 2)
 
 DROP TABLE T1;
+> ok
+
+CREATE TABLE T1(ID BIGINT);
+> ok
+
+INSERT INTO T1 VALUES 1;
+> update count: 1
+
+CREATE TABLE T2(ID BIGINT, C1 BIGINT, C2 BIGINT);
+> ok
+
+INSERT INTO T2 VALUES (1, 1, 1);
+> update count: 1
+
+SELECT * FROM T1 JOIN T2 USING(ID) WHERE (C1, C2) IN ((1, 1), (1, 2));
+> ID C1 C2
+> -- -- --
+> 1  1  1
+> rows: 1
+
+CREATE INDEX T2_C1_C2_IDX ON T2(C1, C2);
+> ok
+
+SELECT * FROM T1 JOIN T2 USING(ID) WHERE (C1, C2) IN ((1, 1), (1, 3));
+> ID C1 C2
+> -- -- --
+> 1  1  1
+> rows: 1
+
+EXPLAIN SELECT * FROM T1 JOIN T2 USING(ID) WHERE (C1, C2) IN ((1, 1), (1, 3));
+>> SELECT "PUBLIC"."T1"."ID", "PUBLIC"."T2"."C1", "PUBLIC"."T2"."C2" FROM "PUBLIC"."T2" /* PUBLIC.T2_C1_C2_IDX: IN(ROW (1, 1), ROW (1, 3)) */ /* WHERE ROW (C1, C2) IN(ROW (1, 1), ROW (1, 3)) */ INNER JOIN "PUBLIC"."T1" /* PUBLIC.T1.tableScan */ ON 1=1 WHERE (ROW ("C1", "C2") IN(ROW (1, 1), ROW (1, 3))) AND ("PUBLIC"."T1"."ID" = "PUBLIC"."T2"."ID")
+
+DROP TABLE T1, T2;
+> ok
+
+CREATE TABLE T1(C0 INT) AS VALUES 1, 2, 3;
+> ok
+
+SELECT COUNT(*) FROM T1 WHERE C0 = 0.5;
+> COUNT(*)
+> --------
+> 0
+> rows: 1
+
+SELECT COUNT(*) FROM T1 WHERE C0 > 2.5;
+> COUNT(*)
+> --------
+> 1
+> rows: 1
+
+DROP TABLE T1;
+> ok
+
+-- Issue #4353: don't give an index that only covers the leading column(s) of
+-- the ORDER BY nearly the same sort discount as an index that covers all of
+-- them, since rows still need a real sort within each group sharing the
+-- leading column's value
+--
+CREATE TABLE TEST(A INT, B INT, C INT, D INT);
+> ok
+
+CREATE INDEX TEST_IDX_1 ON TEST(A, B);
+> ok
+
+CREATE UNIQUE INDEX TEST_IDX_2 ON TEST(A, C, D);
+> ok
+
+INSERT INTO TEST VALUES (1, 1, 1, 1), (1, 2, 2, 2);
+> update count: 2
+
+EXPLAIN SELECT * FROM TEST WHERE A = 1 ORDER BY A, C, D FETCH FIRST 10 ROWS ONLY;
+>> SELECT "PUBLIC"."TEST"."A", "PUBLIC"."TEST"."B", "PUBLIC"."TEST"."C", "PUBLIC"."TEST"."D" FROM "PUBLIC"."TEST" /* PUBLIC.TEST_IDX_2: A = 1 */ WHERE "A" = 1 ORDER BY 1, 3, 4 FETCH FIRST 10 ROWS ONLY /* index sorted */
+
+DROP TABLE TEST;
+> ok
+
+-- An IN(..) condition on a later index column uses the index if all index columns before it are
+-- restricted by X=? conditions, each value is looked up like an X=? condition
+--
+CREATE TABLE TEST(A INT, B INT, C INT, D INT);
+> ok
+
+CREATE INDEX TEST_A_B_C_IDX ON TEST(A, B, C);
+> ok
+
+INSERT INTO TEST SELECT MOD(X, 2), X, MOD(X, 3), X FROM SYSTEM_RANGE(1, 100);
+> update count: 100
+
+EXPLAIN ANALYZE SELECT D FROM TEST WHERE A = 0 AND B IN (10, 20, 31);
+>> SELECT "D" FROM "PUBLIC"."TEST" /* PUBLIC.TEST_A_B_C_IDX: B IN(10, 20, 31) AND A = 0 */ /* scanCount: 3 */ WHERE ("B" IN(10, 20, 31)) AND ("A" = 0)
+
+EXPLAIN ANALYZE SELECT D FROM TEST WHERE A = 0 AND B IN (SELECT X FROM SYSTEM_RANGE(10, 12));
+>> SELECT "D" FROM "PUBLIC"."TEST" /* PUBLIC.TEST_A_B_C_IDX: A = 0 AND B IN(SELECT DISTINCT X FROM SYSTEM_RANGE(10, 12) /* range index */ /* scanCount: 4 */) */ /* scanCount: 3 */ WHERE ("A" = 0) AND ("B" IN( SELECT DISTINCT "X" FROM SYSTEM_RANGE(10, 12) /* range index */ /* scanCount: 4 */))
+
+EXPLAIN ANALYZE SELECT D FROM TEST WHERE A = 0 AND B = ANY(ARRAY[10, 20]);
+>> SELECT "D" FROM "PUBLIC"."TEST" /* PUBLIC.TEST_A_B_C_IDX: A = 0 AND B IN(10, 20) */ /* scanCount: 3 */ WHERE ("A" = 0) AND ("B" = ANY(ARRAY [10, 20]))
+
+EXPLAIN ANALYZE SELECT D FROM TEST WHERE A = 0 AND B = 10 AND C IN (0, 1);
+>> SELECT "D" FROM "PUBLIC"."TEST" /* PUBLIC.TEST_A_B_C_IDX: C IN(0, 1) AND A = 0 AND B = 10 */ /* scanCount: 2 */ WHERE ("C" IN(0, 1)) AND ("A" = 0) AND ("B" = 10)
+
+EXPLAIN ANALYZE SELECT D FROM TEST WHERE A = 0 AND B IN (10, 20, 30) AND C >= 1;
+>> SELECT "D" FROM "PUBLIC"."TEST" /* PUBLIC.TEST_A_B_C_IDX: C >= 1 AND B IN(10, 20, 30) AND A = 0 */ /* scanCount: 3 */ WHERE ("C" >= 1) AND ("B" IN(10, 20, 30)) AND ("A" = 0)
+
+-- There is no X=? condition on B before C, the IN(..) condition on C cannot be used
+EXPLAIN SELECT D FROM TEST WHERE A = 0 AND C IN (0, 1);
+>> SELECT "D" FROM "PUBLIC"."TEST" /* PUBLIC.TEST_A_B_C_IDX: A = 0 */ WHERE ("C" IN(0, 1)) AND ("A" = 0)
+
+SELECT D FROM TEST WHERE A = 0 AND B IN (30, 10, 20) AND C >= 1 ORDER BY A, B;
+> D
+> --
+> 10
+> 20
+> rows (ordered): 2
+
+SELECT D FROM TEST WHERE A = 0 AND B IN (30, 10, 20) ORDER BY A DESC, B DESC;
+> D
+> --
+> 30
+> 20
+> 10
+> rows (ordered): 3
+
+DROP TABLE TEST;
+> ok
+
+-- Issue #4691: a global condition must not be pushed into a query with its own
+-- OFFSET or FETCH limit, otherwise the limit selects different rows
+SELECT * FROM (SELECT 1 AS X UNION ALL SELECT 3 ORDER BY X LIMIT 1) U WHERE X = 3;
+> X
+> -
+> rows: 0
+
+SELECT * FROM (SELECT 1 AS X UNION ALL SELECT 3 ORDER BY X OFFSET 1) U WHERE X = 3;
+> X
+> -
+> 3
+> rows: 1
+
+SELECT * FROM (SELECT 1 AS X UNION ALL SELECT 3 ORDER BY X LIMIT 1) U WHERE X IN (3, 4);
+> X
+> -
+> rows: 0
+
+CREATE TABLE TEST(ID INT) AS VALUES 1, 2, 3;
+> ok
+
+SELECT COUNT(U.X) FROM TEST LEFT JOIN (SELECT 1 AS X UNION ALL SELECT 2 UNION ALL SELECT 3 ORDER BY X LIMIT 1) U ON U.X = TEST.ID;
+> COUNT(U.X)
+> ----------
+> 1
+> rows: 1
+
+DROP TABLE TEST;
 > ok

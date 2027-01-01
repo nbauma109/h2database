@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -20,13 +20,14 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+
 import org.h2.api.ErrorCode;
 import org.h2.command.CommandInterface;
 import org.h2.constraint.Constraint;
-import org.h2.constraint.Constraint.Type;
 import org.h2.engine.Comment;
 import org.h2.engine.Constants;
 import org.h2.engine.Database;
@@ -56,6 +57,7 @@ import org.h2.schema.UserDefinedFunction;
 import org.h2.table.Column;
 import org.h2.table.PlanItem;
 import org.h2.table.Table;
+import org.h2.table.TableSynonym;
 import org.h2.table.TableType;
 import org.h2.util.HasSQL;
 import org.h2.util.IOUtils;
@@ -112,6 +114,19 @@ public class ScriptCommand extends ScriptBase {
     @Override
     public boolean isQuery() {
         return true;
+    }
+
+    @Override
+    public void collectDependencies(HashSet<DbObject> dependencies) {
+        if (data) {
+            // read the data of all tables from the same snapshot
+            for (Table table : getDatabase().getAllTablesAndViews()) {
+                if (table.getTableType() == TableType.TABLE && !excludeSchema(table.getSchema())
+                        && !excludeTable(table)) {
+                    dependencies.add(table);
+                }
+            }
+        }
     }
 
     // TODO lock all tables for 'script' command
@@ -244,9 +259,6 @@ public class ScriptCommand extends ScriptBase {
                 if (excludeTable(table)) {
                     continue;
                 }
-                if (table.isHidden()) {
-                    continue;
-                }
                 table.lock(session, Table.READ_LOCK);
                 String sql = table.getCreateSQL();
                 if (sql == null) {
@@ -287,9 +299,6 @@ public class ScriptCommand extends ScriptBase {
                 if (excludeTable(table)) {
                     continue;
                 }
-                if (table.isHidden()) {
-                    continue;
-                }
                 table.lock(session, Table.READ_LOCK);
                 String createTableSql = table.getCreateSQL();
                 if (createTableSql == null) {
@@ -298,12 +307,9 @@ public class ScriptCommand extends ScriptBase {
                 }
                 final TableType tableType = table.getTableType();
                 add(createTableSql, false);
-                final ArrayList<Constraint> constraints = table.getConstraints();
-                if (constraints != null) {
-                    for (Constraint constraint : constraints) {
-                        if (Constraint.Type.PRIMARY_KEY == constraint.getConstraintType()) {
-                            add(constraint.getCreateSQLWithoutIndexes(), false);
-                        }
+                for (Constraint constraint : table.getConstraints()) {
+                    if (Constraint.Type.PRIMARY_KEY == constraint.getConstraintType()) {
+                        add(constraint.getCreateSQLWithoutIndexes(), false);
                     }
                 }
                 if (TableType.TABLE == tableType) {
@@ -318,9 +324,7 @@ public class ScriptCommand extends ScriptBase {
                         count = generateInsertValues(count, table);
                     }
                 }
-                final ArrayList<Index> indexes = table.getIndexes();
-                for (int j = 0; indexes != null && j < indexes.size(); j++) {
-                    Index index = indexes.get(j);
+                for (Index index : table.getIndexes()) {
                     if (!index.getIndexType().getBelongsToConstraint()) {
                         add(index.getCreateSQL(), false);
                     }
@@ -332,6 +336,18 @@ public class ScriptCommand extends ScriptBase {
                 add("DROP ALIAS IF EXISTS SYSTEM_COMBINE_BLOB", true);
                 tempLobTableCreated = false;
             }
+            // Generate CREATE SYNONYM ...
+            for (Schema schema : schemas) {
+                for (TableSynonym synonym : sorted(schema.getAllSynonyms(), TableSynonym.class)) {
+                    if (excludeTable(synonym.getSynonymFor())) {
+                        continue;
+                    }
+                    if (drop) {
+                        add(synonym.getDropSQL(), false);
+                    }
+                    add(synonym.getCreateSQL(), false);
+                }
+            }
             // Generate CREATE CONSTRAINT ...
             ArrayList<Constraint> constraints = new ArrayList<>();
             for (Schema schema : schemas) {
@@ -339,11 +355,7 @@ public class ScriptCommand extends ScriptBase {
                     if (excludeTable(constraint.getTable())) {
                         continue;
                     }
-                    Type constraintType = constraint.getConstraintType();
-                    if (constraintType != Type.DOMAIN && constraint.getTable().isHidden()) {
-                        continue;
-                    }
-                    if (constraintType != Constraint.Type.PRIMARY_KEY) {
+                    if (constraint.getConstraintType() != Constraint.Type.PRIMARY_KEY) {
                         constraints.add(constraint);
                     }
                 }
@@ -482,9 +494,9 @@ public class ScriptCommand extends ScriptBase {
     }
 
     private int generateInsertValues(int count, Table table) throws IOException {
-        PlanItem plan = table.getBestPlanItem(session, null, null, -1, null, null);
+        PlanItem plan = table.getBestPlanItem(session, null, null, -1, null, null, /*isSelectCommand*/true);
         Index index = plan.getIndex();
-        Cursor cursor = index.find(session, null, null);
+        Cursor cursor = index.find(session, null, null, false);
         Column[] columns = table.getColumns();
         boolean withGenerated = false, withGeneratedAlwaysAsIdentity = false;
         for (Column c : columns) {

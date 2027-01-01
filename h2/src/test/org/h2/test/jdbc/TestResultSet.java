@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -1328,7 +1328,7 @@ public class TestResultSet extends TestDb {
         rs.next();
         assertEquals("-99999-12-23 01:02:03", rs.getString(1));
 
-        stat.execute("CREATE TABLE TEST(ID INT PRIMARY KEY,\"VALUE\" DATETIME)");
+        stat.execute("CREATE TABLE TEST(ID INT PRIMARY KEY,\"VALUE\" TIMESTAMP)");
         stat.execute("INSERT INTO TEST VALUES(1,DATE '2011-11-11')");
         stat.execute("INSERT INTO TEST VALUES(2,TIMESTAMP '2002-02-02 02:02:02')");
         stat.execute("INSERT INTO TEST VALUES(3,TIMESTAMP '1800-1-1 0:0:0')");
@@ -1658,6 +1658,20 @@ public class TestResultSet extends TestDb {
         assertEquals("INTERVAL '-3.1' SECOND", rs.getString(1));
         assertEquals(Duration.ofSeconds(-4, 900_000_000), rs.getObject(1, Duration.class));
         assertThrows(ErrorCode.DATA_CONVERSION_ERROR_1, rs).getObject(1, Period.class);
+
+        rs = stat.executeQuery("CALL INTERVAL '-2:30' HOUR TO MINUTE");
+        rs.next();
+        assertEquals("INTERVAL '-2:30' HOUR TO MINUTE", rs.getString(1));
+        Interval negative = (Interval) rs.getObject(1);
+        assertTrue(negative.isNegative());
+        assertEquals(negative, rs.getObject(1, Interval.class));
+
+        rs = stat.executeQuery("CALL INTERVAL '-1 00:00:00.5' DAY TO SECOND");
+        rs.next();
+        assertEquals("INTERVAL '-1 00:00:00.5' DAY TO SECOND", rs.getString(1));
+        negative = (Interval) rs.getObject(1);
+        assertTrue(negative.isNegative());
+        assertEquals(negative, rs.getObject(1, Interval.class));
     }
 
     private void testBlob() throws SQLException {

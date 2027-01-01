@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -42,6 +42,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.JarOutputStream;
+import java.util.spi.ToolProvider;
 import java.util.zip.CRC32;
 import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
@@ -185,6 +186,17 @@ public class BuildBase {
      */
     protected final String javaExecutable = System.getProperty("java.home") +
             File.separator + "bin" + File.separator + "java";
+
+    /**
+     * Get the full path to a tool of the current JDK, for example javac. The
+     * build may run with a JDK that is not the first one in the path.
+     *
+     * @param name the name of the tool
+     * @return the full path to the tool
+     */
+    protected static String getJdkTool(String name) {
+        return System.getProperty("java.home") + File.separator + "bin" + File.separator + name;
+    }
 
     /**
      * The full path to the tools jar of the current JDK.
@@ -522,16 +534,12 @@ public class BuildBase {
                         "Generating ",
                 }));
             }
-            Class<?> clazz;
-            try {
-                clazz = Class.forName("jdk.javadoc.internal.tool.Main");
-            } catch (Exception e) {
-                clazz = Class.forName("com.sun.tools.javadoc.Main");
+            ToolProvider tool = ToolProvider.findFirst("javadoc").orElse(null);
+            if (tool != null) {
+                result = tool.run(System.out, System.err, args);
+            } else {
+                result = exec(getJdkTool("javadoc"), args(args));
             }
-            Method execute = clazz.getMethod("execute", String[].class);
-            result = (Integer) invoke(execute, null, new Object[] { args });
-        } catch (Exception e) {
-            result = exec("javadoc", args(args));
         } finally {
             System.setOut(old);
         }
@@ -579,7 +587,7 @@ public class BuildBase {
      */
     protected void downloadUsingMaven(String target, String group,
             String artifact, String version, String sha1Checksum) {
-        String repoDir = "https://repo1.maven.org/maven2";
+        String repoDir = "https://repo.maven.apache.org/maven2";
         Path targetFile = Paths.get(target);
         if (Files.exists(targetFile)) {
             return;
@@ -886,14 +894,9 @@ public class BuildBase {
      * @return the Java version (8, 9, 10, 11, 12, 13, etc)
      */
     public static int getJavaVersion() {
-        int version = 8;
+        int version = 11;
         String v = getJavaSpecVersion();
         if (v != null) {
-            int idx = v.indexOf('.');
-            if (idx >= 0) {
-                // 1.8
-                v = v.substring(idx + 1);
-            }
             version = Integer.parseInt(v);
         }
         return version;
@@ -933,7 +936,7 @@ public class BuildBase {
             result = (Integer) invoke(compile, instance, new Object[] { array });
         } catch (Exception e) {
             e.printStackTrace();
-            result = exec("javac", new StringList(array));
+            result = exec(getJdkTool("javac"), new StringList(array));
         } finally {
             System.setErr(old);
         }

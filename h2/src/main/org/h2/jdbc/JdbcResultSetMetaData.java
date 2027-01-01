@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -13,6 +13,7 @@ import org.h2.message.TraceObject;
 import org.h2.result.ResultInterface;
 import org.h2.util.MathUtils;
 import org.h2.value.DataType;
+import org.h2.value.TypeInfo;
 import org.h2.value.ValueToObjectConverter;
 
 /**
@@ -113,6 +114,21 @@ public final class JdbcResultSetMetaData extends TraceObject implements ResultSe
     public String getColumnTypeName(int column) throws SQLException {
         try {
             return result.getColumnType(getColumn("getColumnTypeName", column)).getDeclaredTypeName();
+        } catch (Exception e) {
+            throw logAndConvert(e);
+        }
+    }
+
+    /**
+     * Returns the data type of a column with all its parameters.
+     *
+     * @param column the column index (1,2,...)
+     * @return the data type
+     * @throws SQLException if the result set is closed or invalid
+     */
+    public TypeInfo getColumnTypeInfo(int column) throws SQLException {
+        try {
+            return result.getColumnType(getColumn("getColumnTypeInfo", column));
         } catch (Exception e) {
             throw logAndConvert(e);
         }

@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -7,7 +7,6 @@ package org.h2.mvstore.tx;
 
 import java.util.AbstractMap;
 import java.util.AbstractSet;
-import java.util.BitSet;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -23,6 +22,8 @@ import org.h2.mvstore.MVStoreException;
 import org.h2.mvstore.RootReference;
 import org.h2.mvstore.type.DataType;
 import org.h2.value.VersionedValue;
+
+import static org.h2.value.VersionedValue.NO_OPERATION_ID;
 
 /**
  * A map that supports transactions.
@@ -53,14 +54,14 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
     private final Transaction transaction;
 
     /**
-     * Snapshot of this map as of beginning of transaction or
+     * Snapshot of this map as of beginning of the transaction or
      * first usage within transaction or
      * beginning of the statement, depending on isolation level
      */
     private Snapshot<K,VersionedValue<V>> snapshot;
 
     /**
-     * Snapshot of this map as of beginning of beginning of the statement
+     * Snapshot of this map as of beginning of the statement
      */
     private Snapshot<K,VersionedValue<V>> statementSnapshot;
 
@@ -98,8 +99,8 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
     }
 
     /**
-     * Get the number of entries, as a integer. {@link Integer#MAX_VALUE} is
-     * returned if there are more than this entries.
+     * Get the number of entries, as an integer. {@link Integer#MAX_VALUE} is
+     * returned if there are more entries than it can hold.
      *
      * @return the number of entries, as an integer
      * @see #sizeAsLong()
@@ -154,7 +155,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
     }
 
     private long adjustSize(RootReference<Long, Record<?, ?>>[] undoLogRootReferences,
-            RootReference<K, VersionedValue<V>> mapRootReference, BitSet committingTransactions, long size,
+            RootReference<K, VersionedValue<V>> mapRootReference, long[] committingTransactions, long size,
             long undoLogsTotalSize) {
         // Entries describing removals from the map by this transaction and all transactions,
         // which are committed but not closed yet,
@@ -168,7 +169,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
                 VersionedValue<?> currentValue = cursor.getValue();
                 assert currentValue != null;
                 long operationId = currentValue.getOperationId();
-                if (operationId != 0 &&         // skip committed entries
+                if (operationId != NO_OPERATION_ID &&         // skip committed entries
                         isIrrelevant(operationId, currentValue, committingTransactions)) {
                     --size;
                 }
@@ -197,7 +198,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
                                 // only the last undo entry for any given map
                                 // key should be considered
                                 long operationId = cursor.getKey();
-                                assert operationId != 0;
+                                assert operationId != NO_OPERATION_ID;
                                 if (currentValue.getOperationId() == operationId &&
                                         isIrrelevant(operationId, currentValue, committingTransactions)) {
                                     --size;
@@ -211,13 +212,13 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
         return size;
     }
 
-    private boolean isIrrelevant(long operationId, VersionedValue<?> currentValue, BitSet committingTransactions) {
+    private boolean isIrrelevant(long operationId, VersionedValue<?> currentValue, long[] committingTransactions) {
         Object v;
         if (committingTransactions == null) {
             v = currentValue.getCurrentValue();
         } else {
             int txId = TransactionStore.getTransactionId(operationId);
-            v = txId == transaction.transactionId || committingTransactions.get(txId)
+            v = txId == transaction.transactionId || BitSetHelper.get(committingTransactions, txId)
                     ? currentValue.getCurrentValue() : currentValue.getCommittedValue();
         }
         return v == null;
@@ -245,7 +246,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
     @SuppressWarnings("unchecked")
     @Override
     public V remove(Object key) {
-        return set((K)key, (V)null);
+        return set((K)key, null);
     }
 
     /**
@@ -292,8 +293,9 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
      * @param value to be appended
      */
     public void append(K key, V value) {
-        map.append(key, VersionedValueUncommitted.getInstance(
-                                        transaction.log(new Record<>(map.getId(), key, null)), value, null));
+        long undoKey = transaction.log(map.getId(), key, null);
+        long entryId = TransactionStore.getLogId(undoKey);
+        map.append(key, VersionedValueUncommitted.getInstance(undoKey, value, null, entryId));
         hasChanges = true;
     }
 
@@ -354,8 +356,11 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
         Transaction blockingTransaction;
         VersionedValue<V> result;
         String mapName = null;
+        long rollbackCount;
         do {
             assert transaction.getBlockerId() == 0;
+            // must be read before the entry
+            rollbackCount = transaction.store.rollbackCounter.get();
             @SuppressWarnings("unchecked")
             K k = (K) key;
             // second parameter (value) is not really used,
@@ -378,7 +383,8 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
             if (mapName == null) {
                 mapName = map.getName();
             }
-        } while (timeoutMillis != 0 && transaction.waitFor(blockingTransaction, mapName, key, timeoutMillis));
+        } while (timeoutMillis != 0
+                && transaction.waitFor(blockingTransaction, mapName, key, timeoutMillis, rollbackCount));
 
         throw DataUtils.newMVStoreException(DataUtils.ERROR_TRANSACTION_LOCKED,
                 "Map entry <{0}> with key <{1}> and value {2} is locked by tx {3} and can not be updated by tx {4}"
@@ -475,7 +481,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
                 VersionedValue<V> data = map.get(snapshot.root.root, key);
                 if (data != null) {
                     long id = data.getOperationId();
-                    if (id != 0L && transaction.transactionId == TransactionStore.getTransactionId(id)) {
+                    if (id != NO_OPERATION_ID && transaction.transactionId == TransactionStore.getTransactionId(id)) {
                         return data.getCurrentValue();
                     }
                 }
@@ -488,16 +494,16 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
         }
     }
 
-    private V getFromSnapshot(RootReference<K, VersionedValue<V>> rootRef, BitSet committingTransactions, K key) {
+    private V getFromSnapshot(RootReference<K, VersionedValue<V>> rootRef, long[] committingTransactions, K key) {
         VersionedValue<V> data = map.get(rootRef.root, key);
         if (data == null) {
             // doesn't exist
             return null;
         }
         long id = data.getOperationId();
-        if (id != 0) {
+        if (id != NO_OPERATION_ID) {
             int tx = TransactionStore.getTransactionId(id);
-            if (tx != transaction.transactionId && !committingTransactions.get(tx)) {
+            if (tx != transaction.transactionId && !BitSetHelper.get(committingTransactions, tx)) {
                 // added/modified/removed by uncommitted transaction, change should not be visible
                 return data.getCommittedValue();
             }
@@ -536,6 +542,30 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
         }
     }
 
+    StatementSnapshot saveStatementSnapshot() {
+        return new StatementSnapshot();
+    }
+
+    void refreshStatementSnapshot(long[] committingTransactions) {
+        statementSnapshot = new Snapshot<>(map.flushAndGetRoot(), committingTransactions);
+        if (transaction.allowNonRepeatableRead()) {
+            snapshot = statementSnapshot;
+        }
+    }
+
+    final class StatementSnapshot {
+        private final Snapshot<K, VersionedValue<V>> savedSnapshot = snapshot;
+        private final Snapshot<K, VersionedValue<V>> savedStatementSnapshot = statementSnapshot;
+
+        void restore() {
+            // A repeatable snapshot first acquired by the action belongs to the transaction.
+            if (transaction.allowNonRepeatableRead() || savedSnapshot != null) {
+                snapshot = savedSnapshot;
+            }
+            statementSnapshot = savedStatementSnapshot;
+        }
+    }
+
     /**
      * Create a new snapshot for this map.
      *
@@ -555,20 +585,20 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
      *            function to invoke on a snapshot
      * @return function's result
      */
-    <R> R useSnapshot(BiFunction<RootReference<K,VersionedValue<V>>, BitSet, R> snapshotConsumer) {
+    <R> R useSnapshot(BiFunction<RootReference<K,VersionedValue<V>>, long[], R> snapshotConsumer) {
         // The purpose of the following loop is to get a coherent picture
         // of a state of two independent volatile / atomic variables,
         // which they had at some recent moment in time.
         // In order to get such a "snapshot", we wait for a moment of silence,
         // when neither of the variables concurrently changes it's value.
-        AtomicReference<BitSet> holder = transaction.store.committingTransactions;
-        BitSet committingTransactions = holder.get();
+        AtomicReference<VersionedBitSet> holder = transaction.store.committingTransactions;
+        VersionedBitSet committingTransactions = holder.get();
         while (true) {
-            BitSet prevCommittingTransactions = committingTransactions;
+            VersionedBitSet prevCommittingTransactions = committingTransactions;
             RootReference<K,VersionedValue<V>> root = map.getRoot();
             committingTransactions = holder.get();
             if (committingTransactions == prevCommittingTransactions) {
-                return snapshotConsumer.apply(root, committingTransactions);
+                return snapshotConsumer.apply(root, committingTransactions.bits);
             }
         }
     }
@@ -596,7 +626,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
         VersionedValue<V> data = map.get(key);
         if (data != null) {
             long id = data.getOperationId();
-            return id != 0 && TransactionStore.getTransactionId(id) == transaction.transactionId
+            return id != NO_OPERATION_ID && TransactionStore.getTransactionId(id) == transaction.transactionId
                     && data.getCurrentValue() == null;
         }
         return false;
@@ -640,7 +670,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
 
     @Override
     public Set<Entry<K, V>> entrySet() {
-        return new AbstractSet<Entry<K, V>>() {
+        return new AbstractSet<>() {
 
             @Override
             public Iterator<Entry<K, V>> iterator() {
@@ -697,7 +727,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
     }
 
     /**
-     * Get the entry with smallest key that is larger than the given key, or null if no
+     * Get the entry with the smallest key that is larger than the given key, or null if no
      * such key exists.
      *
      * @param key the key (may not be null)
@@ -719,7 +749,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
     }
 
     /**
-     * Get the entry with smallest key that is larger than or equal to this key,
+     * Get the entry with the smallest key that is larger than or equal to this key,
      * or null if no such key exists.
      *
      * @param key the key (may not be null)
@@ -741,7 +771,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
     }
 
     /**
-     * Get the entry with largest key that is smaller than or equal to this key,
+     * Get the entry with the largest key that is smaller than or equal to this key,
      * or null if no such key exists.
      *
      * @param key the key (may not be null)
@@ -763,7 +793,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
     }
 
     /**
-     * Get the entry with largest key that is smaller than the given key, or null if no
+     * Get the entry with the largest key that is smaller than the given key, or null if no
      * such key exists.
      *
      * @param key the key (may not be null)
@@ -835,6 +865,18 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
     }
 
     /**
+     * Iterate over keys.
+     *
+     * @param from the first key to return
+     * @param to the last key to return or null if there is no limit
+     * @param reverse if true, iterate in reverse (descending) order
+     * @return the iterator
+     */
+    public TMIterator<K, V, K> keyIterator(K from, K to, boolean reverse) {
+        return chooseIterator(from, to, reverse, false);
+    }
+
+    /**
      * Iterate over keys, including keys from uncommitted entries.
      *
      * @param from the first key to return
@@ -854,6 +896,18 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
      */
     public TMIterator<K, V, Map.Entry<K, V>> entryIterator(final K from, final K to) {
         return chooseIterator(from, to, false, true);
+    }
+
+    /**
+     * Iterate over entries.
+     *
+     * @param from the first key to return
+     * @param to the last key to return
+     * @param reverse if true, iterate in reverse (descending) order
+     * @return the iterator
+     */
+    public TMIterator<K, V, Map.Entry<K, V>> entryIterator(K from, K to, boolean reverse) {
+        return chooseIterator(from, to, reverse, true);
     }
 
     private <X> TMIterator<K, V, X> chooseIterator(K from, K to, boolean reverse, boolean forEntries) {
@@ -933,9 +987,9 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
         boolean shouldIgnoreRemoval(VersionedValue<?> data) {
             assert data.getCurrentValue() == null;
             long id = data.getOperationId();
-            if (id != 0) {
+            if (id != NO_OPERATION_ID) {
                 int tx = TransactionStore.getTransactionId(id);
-                return transactionId != tx && !committingTransactions.get(tx);
+                return transactionId != tx && !BitSetHelper.get(committingTransactions, tx);
             }
             return false;
         }
@@ -960,13 +1014,13 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
             while (cursor.hasNext()) {
                 K key = cursor.next();
                 VersionedValue<?> data = cursor.getValue();
-                // If value doesn't exist or it was deleted by a committed transaction,
+                // If value doesn't exist, or it was deleted by a committed transaction,
                 // or if value is a committed one, just return it.
                 if (data != null) {
                     long id = data.getOperationId();
-                    if (id != 0) {
+                    if (id != NO_OPERATION_ID) {
                         int tx = TransactionStore.getTransactionId(id);
-                        if (tx != transactionId && !committingTransactions.get(tx)) {
+                        if (tx != transactionId && !BitSetHelper.get(committingTransactions, tx)) {
                             // current value comes from another uncommitted transaction
                             // take committed value instead
                             Object committedValue = data.getCommittedValue();
@@ -1051,16 +1105,16 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
             while (cursor.hasNext()) {
                 K key = cursor.next();
                 VersionedValue<?> data = cursor.getValue();
-                // If value doesn't exist or it was deleted by a committed transaction,
+                // If value doesn't exist, or it was deleted by a committed transaction,
                 // or if value is a committed one, just return it.
                 if (data != null) {
                     Object value = data.getCommittedValue();
                     long id = data.getOperationId();
-                    if (id != 0) {
+                    if (id != NO_OPERATION_ID) {
                         int tx = TransactionStore.getTransactionId(id);
-                        if (tx == transactionId || committingTransactions.get(tx)) {
+                        if (tx == transactionId || BitSetHelper.get(committingTransactions, tx)) {
                             // value comes from this transaction or another committed transaction
-                            // take current value instead instead of committed one
+                            // take current value instead of committed one
                             value = data.getCurrentValue();
                         }
                     }
@@ -1079,7 +1133,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
                 VersionedValue<V> data = uncommittedCursor.getValue();
                 if (data != null) {
                     long id = data.getOperationId();
-                    if (id != 0L && transactionId == TransactionStore.getTransactionId(id)) {
+                    if (id != NO_OPERATION_ID && transactionId == TransactionStore.getTransactionId(id)) {
                         uncommittedKey = key;
                         uncommittedValue = data.getCurrentValue();
                         return;
@@ -1092,7 +1146,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
     public abstract static class TMIterator<K,V,X> implements Iterator<X> {
         final int transactionId;
 
-        final BitSet committingTransactions;
+        final long[] committingTransactions;
 
         protected final Cursor<K, VersionedValue<V>> cursor;
 
@@ -1116,7 +1170,6 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
 
         /**
          * Fetches a next entry.
-         *
          * This method cannot be used together with {@link #hasNext()} and
          * {@link #next()}.
          *

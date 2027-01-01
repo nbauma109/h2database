@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -16,9 +16,9 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.h2.api.ErrorCode;
-import org.h2.command.Prepared;
 import org.h2.engine.NullsDistinct;
 import org.h2.engine.SessionLocal;
 import org.h2.index.Index;
@@ -55,18 +55,13 @@ public class TableLink extends Table {
     private String driver, url, user, password, originalTable, qualifiedTableName;
     private TableLinkConnection conn;
     private HashMap<String, PreparedStatement> preparedMap = new HashMap<>();
-    private final ArrayList<Index> indexes = Utils.newSmallArrayList();
+    private final List<Index> indexes = new CopyOnWriteArrayList<>();
     private final boolean emitUpdates;
     private LinkedIndex linkedIndex;
     private DbException connectException;
-    private boolean storesLowerCase;
-    private boolean storesMixedCase;
-    private boolean storesMixedCaseQuoted;
-    private boolean supportsMixedCaseIdentifiers;
     private String identifierQuoteString;
     private boolean globalTemporary;
     private boolean readOnly;
-    private final boolean targetsMySql;
     private int fetchSize = 0;
     private boolean autocommit =true;
 
@@ -81,7 +76,6 @@ public class TableLink extends Table {
         this.originalSchema = originalSchema;
         this.originalTable = originalTable;
         this.emitUpdates = emitUpdates;
-        this.targetsMySql = isMySqlUrl(this.url);
         try {
             connect();
         } catch (DbException e) {
@@ -123,10 +117,6 @@ public class TableLink extends Table {
 
     private void readMetaData() throws SQLException {
         DatabaseMetaData meta = conn.getConnection().getMetaData();
-        storesLowerCase = meta.storesLowerCaseIdentifiers();
-        storesMixedCase = meta.storesMixedCaseIdentifiers();
-        storesMixedCaseQuoted = meta.storesMixedCaseQuotedIdentifiers();
-        supportsMixedCaseIdentifiers = meta.supportsMixedCaseIdentifiers();
         identifierQuoteString = meta.getIdentifierQuoteString();
         ArrayList<Column> columnList = Utils.newSmallArrayList();
         HashMap<String, Column> columnMap = new HashMap<>();
@@ -159,7 +149,6 @@ public class TableLink extends Table {
                         break;
                     }
                     String n = rs.getString("COLUMN_NAME");
-                    n = convertColumnName(n);
                     int sqlType = rs.getInt("DATA_TYPE");
                     String sqlTypeName = rs.getString("TYPE_NAME");
                     long precision = rs.getInt("COLUMN_SIZE");
@@ -167,7 +156,7 @@ public class TableLink extends Table {
                     int scale = rs.getInt("DECIMAL_DIGITS");
                     scale = convertScale(sqlType, scale);
                     int type = DataType.convertSQLTypeToValueType(sqlType, sqlTypeName);
-                    Column col = new Column(n, TypeInfo.getTypeInfo(type, precision, scale, null), this, i++);
+                    Column col = new Column(n, getColumnType(type, precision, scale), this, i++);
                     columnList.add(col);
                     columnMap.put(n, col);
                 }
@@ -197,14 +186,13 @@ public class TableLink extends Table {
                 ResultSetMetaData rsMeta = rs.getMetaData();
                 for (int i = 0, l = rsMeta.getColumnCount(); i < l;) {
                     String n = rsMeta.getColumnName(i + 1);
-                    n = convertColumnName(n);
                     int sqlType = rsMeta.getColumnType(i + 1);
                     long precision = rsMeta.getPrecision(i + 1);
                     precision = convertPrecision(sqlType, precision);
                     int scale = rsMeta.getScale(i + 1);
                     scale = convertScale(sqlType, scale);
                     int type = DataType.getValueTypeFromResultSet(rsMeta, i + 1);
-                    Column col = new Column(n, TypeInfo.getTypeInfo(type, precision, scale, null), this, i++);
+                    Column col = new Column(n, getColumnType(type, precision, scale), this, i++);
                     columnList.add(col);
                     columnMap.put(n, col);
                 }
@@ -255,7 +243,6 @@ public class TableLink extends Table {
                 list.add(null);
             }
             String col = rs.getString("COLUMN_NAME");
-            col = convertColumnName(col);
             Column column = columnMap.get(col);
             if (idx == 0) {
                 // workaround for a bug in the SQLite JDBC driver
@@ -298,13 +285,18 @@ public class TableLink extends Table {
                     ? IndexType.createUnique(false, false, uniqueColumnCount, /* TODO */ NullsDistinct.NOT_DISTINCT)
                     : IndexType.createNonUnique(false);
             String col = rs.getString("COLUMN_NAME");
-            col = convertColumnName(col);
             Column column = columnMap.get(col);
             list.add(column);
         }
         if (indexName != null) {
             addIndex(list, uniqueColumnCount, indexType);
         }
+    }
+
+    private static TypeInfo getColumnType(int type, long precision, int scale) {
+        // JDBC meta data doesn't provide the element type of an array
+        return type == Value.ARRAY ? TypeInfo.TYPE_ARRAY_UNKNOWN
+                : TypeInfo.getTypeInfo(type, precision, scale, null);
     }
 
     private static long convertPrecision(int sqlType, long precision) {
@@ -343,23 +335,6 @@ public class TableLink extends Table {
             break;
         }
         return scale;
-    }
-
-    private String convertColumnName(String columnName) {
-        if(targetsMySql) {
-            // MySQL column names are not case-sensitive on any platform
-            columnName = StringUtils.toUpperEnglish(columnName);
-        } else if ((storesMixedCase || storesLowerCase) &&
-                columnName.equals(StringUtils.toLowerEnglish(columnName))) {
-            columnName = StringUtils.toUpperEnglish(columnName);
-        } else if (storesMixedCase && !supportsMixedCaseIdentifiers) {
-            // TeraData
-            columnName = StringUtils.toUpperEnglish(columnName);
-        } else if (storesMixedCase && storesMixedCaseQuoted) {
-            // MS SQL Server (identifiers are case insensitive even if quoted)
-            columnName = StringUtils.toUpperEnglish(columnName);
-        }
-        return columnName;
     }
 
     private void addIndex(List<Column> list, int uniqueColumnCount, IndexType indexType) {
@@ -610,13 +585,8 @@ public class TableLink extends Table {
         return url.startsWith("jdbc:oracle:");
     }
 
-    private static boolean isMySqlUrl(String url) {
-        return url.startsWith("jdbc:mysql:")
-                || url.startsWith("jdbc:mariadb:");
-    }
-
     @Override
-    public ArrayList<Index> getIndexes() {
+    public List<Index> getIndexes() {
         return indexes;
     }
 
@@ -627,18 +597,18 @@ public class TableLink extends Table {
     }
 
     @Override
-    public void updateRows(Prepared prepared, SessionLocal session, LocalResult rows) {
+    public void updateRows(SessionLocal session, LocalResult rows, Runnable cancellationCheck) {
         checkReadOnly();
         if (emitUpdates) {
             while (rows.next()) {
-                prepared.checkCanceled();
+                cancellationCheck.run();
                 Row oldRow = rows.currentRowForTable();
                 rows.next();
                 Row newRow = rows.currentRowForTable();
                 linkedIndex.update(oldRow, newRow, session);
             }
         } else {
-            super.updateRows(prepared, session, rows);
+            super.updateRows(session, rows, cancellationCheck);
         }
     }
 

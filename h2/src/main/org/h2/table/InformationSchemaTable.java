@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -17,7 +17,6 @@ import org.h2.command.Command;
 import org.h2.command.ParserBase;
 import org.h2.constraint.Constraint;
 import org.h2.constraint.Constraint.Type;
-import org.h2.constraint.ConstraintCheck;
 import org.h2.constraint.ConstraintDomain;
 import org.h2.constraint.ConstraintReferential;
 import org.h2.constraint.ConstraintUnique;
@@ -175,6 +174,8 @@ public final class InformationSchemaTable extends MetaTable {
         super(schema, id, type);
         Column[] cols;
         String indexColumnName = null;
+        // the generator uses the value of the index column to find the objects instead of walking all of them
+        boolean indexLookup = false;
         boolean isView = true;
         switch (type) {
         // Standard table
@@ -261,6 +262,7 @@ public final class InformationSchemaTable extends MetaTable {
                     column("REMARKS"), //
             };
             indexColumnName = "TABLE_NAME";
+            indexLookup = true;
             break;
         case COLUMN_PRIVILEGES:
             setMetaTableName("COLUMN_PRIVILEGES");
@@ -577,6 +579,7 @@ public final class InformationSchemaTable extends MetaTable {
                     column("ROW_COUNT_ESTIMATE", TypeInfo.TYPE_BIGINT), //
             };
             indexColumnName = "TABLE_NAME";
+            indexLookup = true;
             break;
         case TABLE_CONSTRAINTS:
             setMetaTableName("TABLE_CONSTRAINTS");
@@ -653,6 +656,7 @@ public final class InformationSchemaTable extends MetaTable {
                     column("REMARKS"), //
             };
             indexColumnName = "TABLE_NAME";
+            indexLookup = true;
             break;
         // Extensions
         case CONSTANTS:
@@ -719,6 +723,7 @@ public final class InformationSchemaTable extends MetaTable {
                     column("INDEX_CLASS"), //
             };
             indexColumnName = "TABLE_NAME";
+            indexLookup = true;
             break;
         case INDEX_COLUMNS:
             setMetaTableName("INDEX_COLUMNS");
@@ -737,6 +742,7 @@ public final class InformationSchemaTable extends MetaTable {
                     column("IS_UNIQUE", TypeInfo.TYPE_BOOLEAN), //
             };
             indexColumnName = "TABLE_NAME";
+            indexLookup = true;
             break;
         case IN_DOUBT:
             setMetaTableName("IN_DOUBT");
@@ -865,8 +871,9 @@ public final class InformationSchemaTable extends MetaTable {
         } else {
             indexColumn = getColumn(database.sysIdentifier(indexColumnName)).getColumnId();
             IndexColumn[] indexCols = IndexColumn.wrap(new Column[] { cols[indexColumn] });
-            metaIndex = new MetaIndex(this, indexCols, false);
+            metaIndex = new MetaIndex(this, indexCols, false, indexLookup);
         }
+        setIndexes();
         this.isView = isView;
     }
 
@@ -1006,36 +1013,20 @@ public final class InformationSchemaTable extends MetaTable {
 
     private void checkConstraints(SessionLocal session, Value indexFrom, Value indexTo, ArrayList<Row> rows,
             String catalog) {
-        for (Schema schema : database.getAllSchemas()) {
-            for (Constraint constraint : schema.getAllConstraints()) {
-                Type constraintType = constraint.getConstraintType();
-                if (constraintType == Constraint.Type.CHECK) {
-                    ConstraintCheck check = (ConstraintCheck) constraint;
-                    Table table = check.getTable();
-                    if (hideTable(table, session)) {
-                        continue;
-                    }
-                } else if (constraintType != Constraint.Type.DOMAIN) {
-                    continue;
-                }
-                String constraintName = constraint.getName();
-                if (!checkIndex(session, constraintName, indexFrom, indexTo)) {
-                    continue;
-                }
-                checkConstraints(session, rows, catalog, constraint, constraintName);
-            }
-        }
+        getAllConstraints(session)
+                .filter(constraint -> constraint.getConstraintType().isCheck()
+                        && checkIndex(session, constraint.getName(), indexFrom, indexTo))
+                .forEach(constraint -> checkConstraints(session, rows, catalog, constraint));
     }
 
-    private void checkConstraints(SessionLocal session, ArrayList<Row> rows, String catalog, Constraint constraint,
-            String constraintName) {
+    private void checkConstraints(SessionLocal session, ArrayList<Row> rows, String catalog, Constraint constraint) {
         add(session, rows,
                 // CONSTRAINT_CATALOG
                 catalog,
                 // CONSTRAINT_SCHEMA
                 constraint.getSchema().getName(),
                 // CONSTRAINT_NAME
-                constraintName,
+                constraint.getName(),
                 // CHECK_CLAUSE
                 constraint.getExpression().getSQL(DEFAULT_SQL_FLAGS, Expression.WITHOUT_PARENTHESES)
         );
@@ -1072,52 +1063,20 @@ public final class InformationSchemaTable extends MetaTable {
     private void columns(SessionLocal session, Value indexFrom, Value indexTo, ArrayList<Row> rows, String catalog) {
         String mainSchemaName = database.getMainSchema().getName();
         String collation = database.getCompareMode().getName();
-        if (indexFrom != null && indexFrom.equals(indexTo)) {
-            String tableName = indexFrom.getString();
-            if (tableName == null) {
-                return;
-            }
-            for (Schema schema : database.getAllSchemas()) {
-                Table table = schema.getTableOrViewByName(session, tableName);
-                if (table != null) {
-                    columns(session, rows, catalog, mainSchemaName, collation, table, table.getName());
-                }
-            }
-            Table table = session.findLocalTempTable(tableName);
-            if (table != null) {
-                columns(session, rows, catalog, mainSchemaName, collation, table, table.getName());
-            }
-        } else {
-            for (Schema schema : database.getAllSchemas()) {
-                for (Table table : schema.getAllTablesAndViews(session)) {
-                    String tableName = table.getName();
-                    if (checkIndex(session, tableName, indexFrom, indexTo)) {
-                        columns(session, rows, catalog, mainSchemaName, collation, table, tableName);
-                    }
-                }
-            }
-            for (Table table : session.getLocalTempTables()) {
-                String tableName = table.getName();
-                if (checkIndex(session, tableName, indexFrom, indexTo)) {
-                    columns(session, rows, catalog, mainSchemaName, collation, table, tableName);
-                }
-            }
-        }
+        getAllTables(session, indexFrom, indexTo)
+                .forEach(table -> columns(session, rows, catalog, mainSchemaName, collation, table));
     }
 
     private void columns(SessionLocal session, ArrayList<Row> rows, String catalog, String mainSchemaName,
-            String collation, Table table, String tableName) {
-        if (hideTable(table, session)) {
-            return;
-        }
+            String collation, Table table) {
         Column[] cols = table.getColumns();
         for (int i = 0, l = cols.length; i < l;) {
-            columns(session, rows, catalog, mainSchemaName, collation, table, tableName, cols[i], ++i);
+            columns(session, rows, catalog, mainSchemaName, collation, table, cols[i], ++i);
         }
     }
 
     private void columns(SessionLocal session, ArrayList<Row> rows, String catalog, String mainSchemaName,
-            String collation, Table table, String tableName, Column c, int ordinalPosition) {
+            String collation, Table table, Column c, int ordinalPosition) {
         TypeInfo typeInfo = c.getType();
         DataTypeInformation dt = DataTypeInformation.valueOf(typeInfo);
         String characterSetCatalog, characterSetSchema, characterSetName, collationName;
@@ -1175,7 +1134,7 @@ public final class InformationSchemaTable extends MetaTable {
                 // TABLE_SCHEMA
                 table.getSchema().getName(),
                 // TABLE_NAME
-                tableName,
+                table.getName(),
                 // COLUMN_NAME
                 c.getName(),
                 // ORDINAL_POSITION
@@ -1278,11 +1237,7 @@ public final class InformationSchemaTable extends MetaTable {
                 continue;
             }
             Table table = (Table) object;
-            if (hideTable(table, session)) {
-                continue;
-            }
-            String tableName = table.getName();
-            if (!checkIndex(session, tableName, indexFrom, indexTo)) {
+            if (!checkIndex(session, table.getName(), indexFrom, indexTo)) {
                 continue;
             }
             DbObject grantee = r.getGrantee();
@@ -1295,11 +1250,8 @@ public final class InformationSchemaTable extends MetaTable {
 
     private void constraintColumnUsage(SessionLocal session, Value indexFrom, Value indexTo, ArrayList<Row> rows,
             String catalog) {
-        for (Schema schema : database.getAllSchemas()) {
-            for (Constraint constraint : schema.getAllConstraints()) {
-                constraintColumnUsage(session, indexFrom, indexTo, rows, catalog, constraint);
-            }
-        }
+        getAllConstraints(session)
+                .forEach(constraint -> constraintColumnUsage(session, indexFrom, indexTo, rows, catalog, constraint));
     }
 
     private void constraintColumnUsage(SessionLocal session, Value indexFrom, Value indexTo, ArrayList<Row> rows,
@@ -1311,7 +1263,7 @@ public final class InformationSchemaTable extends MetaTable {
             constraint.getExpression().isEverything(ExpressionVisitor.getColumnsVisitor(columns, null));
             for (Column column : columns) {
                 Table table = column.getTable();
-                if (checkIndex(session, table.getName(), indexFrom, indexTo) && !hideTable(table, session)) {
+                if (checkIndex(session, table.getName(), indexFrom, indexTo)) {
                     addConstraintColumnUsage(session, rows, catalog, constraint, column);
                 }
             }
@@ -1319,7 +1271,7 @@ public final class InformationSchemaTable extends MetaTable {
         }
         case REFERENTIAL: {
             Table table = constraint.getRefTable();
-            if (checkIndex(session, table.getName(), indexFrom, indexTo) && !hideTable(table, session)) {
+            if (checkIndex(session, table.getName(), indexFrom, indexTo)) {
                 for (Column column : constraint.getReferencedColumns(table)) {
                     addConstraintColumnUsage(session, rows, catalog, constraint, column);
                 }
@@ -1329,7 +1281,7 @@ public final class InformationSchemaTable extends MetaTable {
         case PRIMARY_KEY:
         case UNIQUE: {
             Table table = constraint.getTable();
-            if (checkIndex(session, table.getName(), indexFrom, indexTo) && !hideTable(table, session)) {
+            if (checkIndex(session, table.getName(), indexFrom, indexTo)) {
                 for (Column column : constraint.getReferencedColumns(table)) {
                     addConstraintColumnUsage(session, rows, catalog, constraint, column);
                 }
@@ -1530,9 +1482,6 @@ public final class InformationSchemaTable extends MetaTable {
 
     private void elementTypesFieldsForTable(SessionLocal session, ArrayList<Row> rows, String catalog, int type,
             String mainSchemaName, String collation, String schemaName, Table table) {
-        if (hideTable(table, session)) {
-            return;
-        }
         String tableName = table.getName();
         Column[] cols = table.getColumns();
         for (int i = 0; i < cols.length; i++) {
@@ -1729,29 +1678,23 @@ public final class InformationSchemaTable extends MetaTable {
 
     private void keyColumnUsage(SessionLocal session, Value indexFrom, Value indexTo, ArrayList<Row> rows,
             String catalog) {
-        for (Schema schema : database.getAllSchemas()) {
-            for (Constraint constraint : schema.getAllConstraints()) {
-                Constraint.Type constraintType = constraint.getConstraintType();
-                IndexColumn[] indexColumns = null;
-                if (constraintType == Constraint.Type.UNIQUE || constraintType == Constraint.Type.PRIMARY_KEY) {
-                    indexColumns = ((ConstraintUnique) constraint).getColumns();
-                } else if (constraintType == Constraint.Type.REFERENTIAL) {
-                    indexColumns = ((ConstraintReferential) constraint).getColumns();
-                }
-                if (indexColumns == null) {
-                    continue;
-                }
-                Table table = constraint.getTable();
-                if (hideTable(table, session)) {
-                    continue;
-                }
-                String tableName = table.getName();
-                if (!checkIndex(session, tableName, indexFrom, indexTo)) {
-                    continue;
-                }
-                keyColumnUsage(session, rows, catalog, constraint, constraintType, indexColumns, table, tableName);
+        getAllConstraints(session).forEach(constraint -> {
+            Constraint.Type constraintType = constraint.getConstraintType();
+            IndexColumn[] indexColumns;
+            if (constraintType.isUnique()) {
+                indexColumns = ((ConstraintUnique) constraint).getColumns();
+            } else if (constraintType == Constraint.Type.REFERENTIAL) {
+                indexColumns = ((ConstraintReferential) constraint).getColumns();
+            } else {
+                return;
             }
-        }
+            Table table = constraint.getTable();
+            String tableName = table.getName();
+            if (!checkIndex(session, tableName, indexFrom, indexTo)) {
+                return;
+            }
+            keyColumnUsage(session, rows, catalog, constraint, constraintType, indexColumns, table, tableName);
+        });
     }
 
     private void keyColumnUsage(SessionLocal session, ArrayList<Row> rows, String catalog, Constraint constraint,
@@ -1907,25 +1850,15 @@ public final class InformationSchemaTable extends MetaTable {
 
     private void referentialConstraints(SessionLocal session, Value indexFrom, Value indexTo, ArrayList<Row> rows,
             String catalog) {
-        for (Schema schema : database.getAllSchemas()) {
-            for (Constraint constraint : schema.getAllConstraints()) {
-                if (constraint.getConstraintType() != Constraint.Type.REFERENTIAL) {
-                    continue;
-                }
-                if (hideTable(constraint.getTable(), session)) {
-                    continue;
-                }
-                String constraintName = constraint.getName();
-                if (!checkIndex(session, constraintName, indexFrom, indexTo)) {
-                    continue;
-                }
-                referentialConstraints(session, rows, catalog, (ConstraintReferential) constraint, constraintName);
-            }
-        }
+        getAllConstraints(session)
+                .filter(constraint -> constraint.getConstraintType() == Type.REFERENTIAL
+                        && checkIndex(session, constraint.getName(), indexFrom, indexTo))
+                .forEach(constraint -> referentialConstraints(session, rows, catalog,
+                        (ConstraintReferential) constraint));
     }
 
     private void referentialConstraints(SessionLocal session, ArrayList<Row> rows, String catalog,
-            ConstraintReferential constraint, String constraintName) {
+            ConstraintReferential constraint) {
         ConstraintUnique unique = constraint.getReferencedConstraint();
         add(session, rows,
                 // CONSTRAINT_CATALOG
@@ -1933,7 +1866,7 @@ public final class InformationSchemaTable extends MetaTable {
                 // CONSTRAINT_SCHEMA
                 constraint.getSchema().getName(),
                 // CONSTRAINT_NAME
-                constraintName,
+                constraint.getName(),
                 // UNIQUE_CONSTRAINT_CATALOG
                 catalog,
                 // UNIQUE_CONSTRAINT_SCHEMA
@@ -2169,27 +2102,10 @@ public final class InformationSchemaTable extends MetaTable {
     }
 
     private void tables(SessionLocal session, Value indexFrom, Value indexTo, ArrayList<Row> rows, String catalog) {
-        for (Schema schema : database.getAllSchemas()) {
-            for (Table table : schema.getAllTablesAndViews(session)) {
-                String tableName = table.getName();
-                if (checkIndex(session, tableName, indexFrom, indexTo)) {
-                    tables(session, rows, catalog, table, tableName);
-                }
-            }
-        }
-        for (Table table : session.getLocalTempTables()) {
-            String tableName = table.getName();
-            if (checkIndex(session, tableName, indexFrom, indexTo)) {
-                tables(session, rows, catalog, table, tableName);
-            }
-        }
+        getAllTables(session, indexFrom, indexTo).forEach(table -> tables(session, rows, catalog, table));
     }
 
-    private void tables(SessionLocal session, ArrayList<Row> rows, String catalog, Table table,
-            String tableName) {
-        if (hideTable(table, session)) {
-            return;
-        }
+    private void tables(SessionLocal session, ArrayList<Row> rows, String catalog, Table table) {
         String commitAction, storageType;
         if (table.isTemporary()) {
             commitAction = table.getOnCommitTruncate() ? "DELETE" : table.getOnCommitDrop() ? "DROP" : "PRESERVE";
@@ -2215,7 +2131,7 @@ public final class InformationSchemaTable extends MetaTable {
                 // TABLE_SCHEMA
                 table.getSchema().getName(),
                 // TABLE_NAME
-                tableName,
+                table.getName(),
                 // TABLE_TYPE
                 table.getSQLTableType(),
                 // IS_INSERTABLE_INTO"
@@ -2238,27 +2154,15 @@ public final class InformationSchemaTable extends MetaTable {
 
     private void tableConstraints(SessionLocal session, Value indexFrom, Value indexTo, ArrayList<Row> rows,
             String catalog) {
-        for (Schema schema : database.getAllSchemas()) {
-            for (Constraint constraint : schema.getAllConstraints()) {
-                Constraint.Type constraintType = constraint.getConstraintType();
-                if (constraintType == Constraint.Type.DOMAIN) {
-                    continue;
-                }
-                Table table = constraint.getTable();
-                if (hideTable(table, session)) {
-                    continue;
-                }
-                String tableName = table.getName();
-                if (!checkIndex(session, tableName, indexFrom, indexTo)) {
-                    continue;
-                }
-                tableConstraints(session, rows, catalog, constraint, constraintType, table, tableName);
-            }
-        }
+        getAllConstraints(session)
+                .filter(constraint -> constraint.getConstraintType() != Constraint.Type.DOMAIN
+                        && checkIndex(session, constraint.getTable().getName(), indexFrom, indexTo))
+                .forEach(constraint -> tableConstraints(session, rows, catalog, constraint));
     }
 
-    private void tableConstraints(SessionLocal session, ArrayList<Row> rows, String catalog, Constraint constraint,
-            Constraint.Type constraintType, Table table, String tableName) {
+    private void tableConstraints(SessionLocal session, ArrayList<Row> rows, String catalog, Constraint constraint) {
+        Constraint.Type constraintType = constraint.getConstraintType();
+        Table table = constraint.getTable();
         Index index = constraint.getIndex();
         boolean enforced;
         if (constraintType != Constraint.Type.REFERENTIAL) {
@@ -2281,7 +2185,7 @@ public final class InformationSchemaTable extends MetaTable {
                 // TABLE_SCHEMA
                 table.getSchema().getName(),
                 // TABLE_NAME
-                tableName,
+                table.getName(),
                 // IS_DEFERRABLE
                 "NO",
                 // INITIALLY_DEFERRED
@@ -2312,11 +2216,7 @@ public final class InformationSchemaTable extends MetaTable {
                 continue;
             }
             Table table = (Table) object;
-            if (hideTable(table, session)) {
-                continue;
-            }
-            String tableName = table.getName();
-            if (!checkIndex(session, tableName, indexFrom, indexTo)) {
+            if (!checkIndex(session, table.getName(), indexFrom, indexTo)) {
                 continue;
             }
             addPrivileges(session, rows, r.getGrantee(), catalog, table, null, r.getRightMask());
@@ -2384,27 +2284,11 @@ public final class InformationSchemaTable extends MetaTable {
     }
 
     private void views(SessionLocal session, Value indexFrom, Value indexTo, ArrayList<Row> rows, String catalog) {
-        for (Schema schema : database.getAllSchemas()) {
-            for (Table table : schema.getAllTablesAndViews(session)) {
-                if (table.isView()) {
-                    String tableName = table.getName();
-                    if (checkIndex(session, tableName, indexFrom, indexTo)) {
-                        views(session, rows, catalog, table, tableName);
-                    }
-                }
-            }
-        }
-        for (Table table : session.getLocalTempTables()) {
-            if (table.isView()) {
-                String tableName = table.getName();
-                if (checkIndex(session, tableName, indexFrom, indexTo)) {
-                    views(session, rows, catalog, table, tableName);
-                }
-            }
-        }
+        getAllTables(session, indexFrom, indexTo).filter(Table::isView)
+                .forEach(table -> views(session, rows, catalog, table));
     }
 
-    private void views(SessionLocal session, ArrayList<Row> rows, String catalog, Table table, String tableName) {
+    private void views(SessionLocal session, ArrayList<Row> rows, String catalog, Table table) {
         String viewDefinition, status = "VALID";
         if (table instanceof TableView) {
             TableView view = (TableView) table;
@@ -2430,7 +2314,7 @@ public final class InformationSchemaTable extends MetaTable {
                 // TABLE_SCHEMA
                 table.getSchema().getName(),
                 // TABLE_NAME
-                tableName,
+                table.getName(),
                 // VIEW_DEFINITION
                 viewDefinition,
                 // CHECK_OPTION
@@ -2567,62 +2451,23 @@ public final class InformationSchemaTable extends MetaTable {
 
     private void indexes(SessionLocal session, Value indexFrom, Value indexTo, ArrayList<Row> rows, String catalog,
             boolean columns) {
-        if (indexFrom != null && indexFrom.equals(indexTo)) {
-            String tableName = indexFrom.getString();
-            if (tableName == null) {
-                return;
-            }
-            for (Schema schema : database.getAllSchemas()) {
-                Table table = schema.getTableOrViewByName(session, tableName);
-                if (table != null) {
-                    indexes(session, rows, catalog, columns, table, table.getName());
-                }
-            }
-            Table table = session.findLocalTempTable(tableName);
-            if (table != null) {
-                indexes(session, rows, catalog, columns, table, table.getName());
-            }
-        } else {
-            for (Schema schema : database.getAllSchemas()) {
-                for (Table table : schema.getAllTablesAndViews(session)) {
-                    String tableName = table.getName();
-                    if (checkIndex(session, tableName, indexFrom, indexTo)) {
-                        indexes(session, rows, catalog, columns, table, tableName);
-                    }
-                }
-            }
-            for (Table table : session.getLocalTempTables()) {
-                String tableName = table.getName();
-                if (checkIndex(session, tableName, indexFrom, indexTo)) {
-                    indexes(session, rows, catalog, columns, table, tableName);
-                }
-            }
-        }
+        getAllTables(session, indexFrom, indexTo).forEach(table -> indexes(session, rows, catalog, columns, table));
     }
 
-    private void indexes(SessionLocal session, ArrayList<Row> rows, String catalog, boolean columns, Table table,
-            String tableName) {
-        if (hideTable(table, session)) {
-            return;
-        }
-        ArrayList<Index> indexes = table.getIndexes();
-        if (indexes == null) {
-            return;
-        }
-        for (Index index : indexes) {
+    private void indexes(SessionLocal session, ArrayList<Row> rows, String catalog, boolean columns, Table table) {
+        for (Index index : table.getIndexes()) {
             if (index.getCreateSQL() == null) {
                 continue;
             }
             if (columns) {
-                indexColumns(session, rows, catalog, table, tableName, index);
+                indexColumns(session, rows, catalog, table, index);
             } else {
-                indexes(session, rows, catalog, table, tableName, index);
+                indexes(session, rows, catalog, table, index);
             }
         }
     }
 
-    private void indexes(SessionLocal session, ArrayList<Row> rows, String catalog, Table table, String tableName,
-            Index index) {
+    private void indexes(SessionLocal session, ArrayList<Row> rows, String catalog, Table table, Index index) {
         IndexType indexType = index.getIndexType();
         add(session, rows,
                 // INDEX_CATALOG
@@ -2636,7 +2481,7 @@ public final class InformationSchemaTable extends MetaTable {
                 // TABLE_SCHEMA
                 table.getSchema().getName(),
                 // TABLE_NAME
-                tableName,
+                table.getName(),
                 // INDEX_TYPE_NAME
                 indexType.getSQL(false),
                 // NULLS_DISTINCT
@@ -2650,8 +2495,7 @@ public final class InformationSchemaTable extends MetaTable {
             );
     }
 
-    private void indexColumns(SessionLocal session, ArrayList<Row> rows, String catalog, Table table,
-            String tableName, Index index) {
+    private void indexColumns(SessionLocal session, ArrayList<Row> rows, String catalog, Table table, Index index) {
         IndexColumn[] cols = index.getIndexColumns();
         int uniqueColumnCount = index.getUniqueColumnCount();
         for (int i = 0, l = cols.length; i < l;) {
@@ -2669,7 +2513,7 @@ public final class InformationSchemaTable extends MetaTable {
                     // TABLE_SCHEMA
                     table.getSchema().getName(),
                     // TABLE_NAME
-                    tableName,
+                    table.getName(),
                     // COLUMN_NAME
                     idxCol.column.getName(),
                     // ORDINAL_POSITION
@@ -2725,6 +2569,9 @@ public final class InformationSchemaTable extends MetaTable {
     }
 
     private void queryStatistics(SessionLocal session, ArrayList<Row> rows) {
+        if (!session.getUser().isAdmin()) {
+            return;
+        }
         QueryStatisticsData control = database.getQueryStatisticsData();
         if (control != null) {
             for (QueryStatisticsData.QueryEntry entry : control.getQueries()) {
@@ -2962,9 +2809,6 @@ public final class InformationSchemaTable extends MetaTable {
                 add(session, rows, "property." + s, Utils.getProperty(s, ""));
             }
         }
-        add(session, rows, "DEFAULT_NULL_ORDERING", database.getDefaultNullOrdering().name());
-        add(session, rows, "EXCLUSIVE", database.getExclusiveSession() == null ? "FALSE" : "TRUE");
-        add(session, rows, "MODE", database.getMode().getName());
         add(session, rows, "QUERY_TIMEOUT", Integer.toString(session.getQueryTimeout()));
         add(session, rows, "TIME ZONE", session.currentTimeZone().getId());
         add(session, rows, "TRUNCATE_LARGE_LENGTH", session.isTruncateLargeLength() ? "TRUE" : "FALSE");
@@ -2974,13 +2818,7 @@ public final class InformationSchemaTable extends MetaTable {
         if (nonKeywords != null) {
             add(session, rows, "NON_KEYWORDS", ParserBase.formatNonKeywords(nonKeywords));
         }
-        add(session, rows, "RETENTION_TIME", Integer.toString(database.getRetentionTime()));
-        add(session, rows, "WRITE_DELAY", Integer.toString(database.getWriteDelay()));
-        // database settings
-        for (Map.Entry<String, String> entry : database.getSettings().getSortedSettings()) {
-            add(session, rows, entry.getKey(), entry.getValue());
-        }
-        database.getStore().getMvStore().populateInfo((name, value) -> add(session, rows, name, value));
+        database.populateInfo((name, value) -> add(session, rows, name, value));
     }
 
     private void synonyms(SessionLocal session, ArrayList<Row> rows, String catalog) {

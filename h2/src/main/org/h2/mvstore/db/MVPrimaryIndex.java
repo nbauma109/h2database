@@ -1,10 +1,11 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
 package org.h2.mvstore.db;
 
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map.Entry;
 import java.util.concurrent.atomic.AtomicLong;
@@ -29,14 +30,14 @@ import org.h2.table.Column;
 import org.h2.table.IndexColumn;
 import org.h2.table.TableFilter;
 import org.h2.value.Value;
+import org.h2.value.ValueDecfloat;
 import org.h2.value.ValueLob;
-import org.h2.value.ValueNull;
 import org.h2.value.VersionedValue;
 
 /**
  * A table stored in a MVStore.
  */
-public class MVPrimaryIndex extends MVIndex<Long, SearchRow> {
+public final class MVPrimaryIndex extends MVIndex<Long, SearchRow> {
 
     private final MVTable mvTable;
     private final String mapName;
@@ -117,8 +118,10 @@ public class MVPrimaryIndex extends MVIndex<Long, SearchRow> {
                     // committed
                     errorCode = ErrorCode.DUPLICATE_KEY_1;
                 }
-                DbException e = DbException.get(errorCode,
-                        getDuplicatePrimaryKeyMessage(mainIndexColumn).append(' ').append(old).toString());
+                // Report only the key, the current user may have no SELECT
+                // right on the existing row
+                DbException e = DbException.get(errorCode, getDuplicatePrimaryKeyMessage(mainIndexColumn)
+                        .append(" VALUES (").append(rowKey).append(')').toString());
                 e.setSource(this);
                 throw e;
             }
@@ -158,10 +161,6 @@ public class MVPrimaryIndex extends MVIndex<Long, SearchRow> {
 
     @Override
     public void update(SessionLocal session, Row oldRow, Row newRow) {
-        if (mainIndexColumn != SearchRow.ROWID_INDEX) {
-            long c = newRow.getValue(mainIndexColumn).getLong();
-            newRow.setKey(c);
-        }
         long key = oldRow.getKey();
         assert mainIndexColumn != SearchRow.ROWID_INDEX || key != 0;
         assert key == newRow.getKey() : key + " != " + newRow.getKey();
@@ -186,11 +185,11 @@ public class MVPrimaryIndex extends MVIndex<Long, SearchRow> {
 
         TransactionMap<Long,SearchRow> map = getMap(session);
         try {
-            Row existing = (Row)map.put(key, newRow);
+            Object existing = map.put(key, newRow);
             if (existing == null) {
                 StringBuilder builder = new StringBuilder();
                 getSQL(builder, TRACE_SQL_FLAGS).append(": ").append(key);
-                throw DbException.get(ErrorCode.ROW_NOT_FOUND_WHEN_DELETING_1, builder.toString());
+                throw DbException.get(ErrorCode.ROW_NOT_FOUND_IN_PRIMARY_INDEX, builder.toString());
             }
         } catch (MVStoreException e) {
             throw mvTable.convertException(e);
@@ -229,31 +228,101 @@ public class MVPrimaryIndex extends MVIndex<Long, SearchRow> {
     }
 
     @Override
-    public Cursor find(SessionLocal session, SearchRow first, SearchRow last) {
-        long min = extractPKFromRow(first, Long.MIN_VALUE);
-        long max = extractPKFromRow(last, Long.MAX_VALUE);
-        return find(session, min, max);
-    }
-
-    private long extractPKFromRow(SearchRow row, long defaultValue) {
-        long result;
-        if (row == null) {
-            result = defaultValue;
-        } else if (mainIndexColumn == SearchRow.ROWID_INDEX) {
-            result = row.getKey();
+    public Cursor find(SessionLocal session, SearchRow first, SearchRow last, boolean reverse) {
+        Long min, max;
+        Value v;
+        if (first == null) {
+            min = null;
+        } else if (mainIndexColumn == SearchRow.ROWID_INDEX || (v = first.getValue(mainIndexColumn)) == null) {
+            min = first.getKey();
         } else {
-            Value v = row.getValue(mainIndexColumn);
-            if (v == null) {
-                result = row.getKey();
-            } else if (v == ValueNull.INSTANCE) {
-                result = 0L;
-            } else {
-                result = v.getLong();
+            switch (v.getValueType()) {
+            case Value.NULL:
+                return SingleRowCursor.EMPTY;
+            case Value.REAL:
+            case Value.DOUBLE: {
+                double d = v.getDouble();
+                if (Double.isNaN(d)) {
+                    return SingleRowCursor.EMPTY;
+                } else {
+                    min = (long) d;
+                }
+                break;
+            }
+            case Value.DECFLOAT:
+                if (!((ValueDecfloat) v).isFinite()) {
+                    if (v == ValueDecfloat.NEGATIVE_INFINITY) {
+                        min = null;
+                    } else {
+                        return SingleRowCursor.EMPTY;
+                    }
+                    break;
+                }
+                //$FALL-THROUGH$
+            case Value.NUMERIC: {
+                BigDecimal bd = v.getBigDecimal();
+                if (bd.compareTo(Value.MAX_LONG_DECIMAL) > 0) {
+                    return SingleRowCursor.EMPTY;
+                } else if (bd.compareTo(Value.MIN_LONG_DECIMAL) < 0) {
+                    min = null;
+                } else {
+                    min = bd.longValue();
+                }
+                break;
+            }
+            default:
+                min = v.getLong();
             }
         }
-        return result;
+        if (last == null) {
+            max = null;
+        } else if (mainIndexColumn == SearchRow.ROWID_INDEX || (v = last.getValue(mainIndexColumn)) == null) {
+            max = last.getKey();
+        } else {
+            switch (v.getValueType()) {
+            case Value.NULL:
+                return SingleRowCursor.EMPTY;
+            case Value.REAL:
+            case Value.DOUBLE: {
+                double d = v.getDouble();
+                if (Double.isNaN(d)) {
+                    max = null;
+                } else {
+                    max = (long) d;
+                }
+                break;
+            }
+            case Value.DECFLOAT:
+                if (!((ValueDecfloat) v).isFinite()) {
+                    if (v == ValueDecfloat.NEGATIVE_INFINITY) {
+                        return SingleRowCursor.EMPTY;
+                    } else {
+                        max = null;
+                    }
+                    break;
+                }
+                //$FALL-THROUGH$
+            case Value.NUMERIC: {
+                BigDecimal bd = v.getBigDecimal();
+                if (bd.compareTo(Value.MAX_LONG_DECIMAL) > 0) {
+                    max = null;
+                } else if (bd.compareTo(Value.MIN_LONG_DECIMAL) < 0) {
+                    return SingleRowCursor.EMPTY;
+                } else {
+                    max = bd.longValue();
+                }
+                break;
+            }
+            default:
+                max = v.getLong();
+            }
+        }
+        TransactionMap<Long,SearchRow> map = getMap(session);
+        if (min != null && max != null && min.longValue() == max.longValue()) {
+            return new SingleRowCursor(setRowKey((Row) map.getFromSnapshot(min), min));
+        }
+        return new MVStoreCursor(map.entryIterator(min, max, reverse));
     }
-
 
     @Override
     public MVTable getTable() {
@@ -273,10 +342,10 @@ public class MVPrimaryIndex extends MVIndex<Long, SearchRow> {
     @Override
     public double getCost(SessionLocal session, int[] masks,
             TableFilter[] filters, int filter, SortOrder sortOrder,
-            AllColumnsForPlan allColumnsSet) {
+            AllColumnsForPlan allColumnsSet, boolean isSelectCommand) {
         try {
             return 10 * getCostRangeIndex(masks, dataMap.sizeAsLongMax(),
-                    filters, filter, sortOrder, true, allColumnsSet);
+                    filters, filter, sortOrder, true, allColumnsSet, isSelectCommand);
         } catch (MVStoreException e) {
             throw DbException.get(ErrorCode.OBJECT_CLOSED, e);
         }
@@ -285,12 +354,12 @@ public class MVPrimaryIndex extends MVIndex<Long, SearchRow> {
     @Override
     public int getColumnIndex(Column col) {
         // can not use this index - use the delegate index instead
-        return SearchRow.ROWID_INDEX;
+        return -1;
     }
 
     @Override
     public boolean isFirstColumn(Column column) {
-        return false;
+        return column.getColumnId() == SearchRow.ROWID_INDEX && column.getTable() == table;
     }
 
     @Override
@@ -319,7 +388,8 @@ public class MVPrimaryIndex extends MVIndex<Long, SearchRow> {
     public Cursor findFirstOrLast(SessionLocal session, boolean first) {
         TransactionMap<Long, SearchRow> map = getMap(session);
         Entry<Long, SearchRow> entry = first ? map.firstEntry() : map.lastEntry();
-        return new SingleRowCursor(entry != null ? setRowKey((Row) entry.getValue(), entry.getKey()) : null);
+        return entry != null ? new SingleRowCursor(setRowKey((Row) entry.getValue(), entry.getKey()))
+                : SingleRowCursor.EMPTY;
     }
 
     @Override
@@ -346,11 +416,6 @@ public class MVPrimaryIndex extends MVIndex<Long, SearchRow> {
         return getRowCountMax();
     }
 
-    @Override
-    public long getDiskSpaceUsed() {
-        return dataMap.map.getRootPage().getDiskSpaceUsed();
-    }
-
     public String getMapName() {
         return mapName;
     }
@@ -365,17 +430,14 @@ public class MVPrimaryIndex extends MVIndex<Long, SearchRow> {
         throw new UnsupportedOperationException();
     }
 
-    private Cursor find(SessionLocal session, Long first, Long last) {
-        TransactionMap<Long,SearchRow> map = getMap(session);
-        if (first != null && last != null && first.longValue() == last.longValue()) {
-            return new SingleRowCursor(setRowKey((Row) map.getFromSnapshot(first), first));
-        }
-        return new MVStoreCursor(map.entryIterator(first, last));
-    }
-
     @Override
     public boolean isRowIdIndex() {
         return true;
+    }
+
+    @Override
+    public boolean areRowsEquivalent(Row rowOne, Row rowTwo) {
+        return rowOne == rowTwo || rowOne.getKey() == rowTwo.getKey();
     }
 
     /**

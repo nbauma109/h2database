@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -17,12 +17,16 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.LongConsumer;
@@ -30,6 +34,8 @@ import java.util.function.Predicate;
 import org.h2.compress.CompressDeflate;
 import org.h2.compress.CompressLZF;
 import org.h2.compress.Compressor;
+import org.h2.engine.Constants;
+import org.h2.mvstore.tx.TransactionStore;
 import org.h2.mvstore.type.StringDataType;
 import org.h2.store.fs.FileUtils;
 import org.h2.util.Utils;
@@ -123,7 +129,7 @@ MVStore:
 /**
  * A persistent storage for maps.
  */
-public class MVStore implements AutoCloseable {
+public final class MVStore implements AutoCloseable {
 
     /**
      * Store is open.
@@ -148,6 +154,11 @@ public class MVStore implements AutoCloseable {
      */
     static final long INITIAL_VERSION = -1;
 
+    /**
+     * the maximum auto-commit buffer size, in KB (100 MB).
+     */
+    static final int MAX_AUTO_COMMIT_BUFFER_SIZE_KB = 100 * 1024;
+
 
     /**
      * Lock which governs access to major store operations: store(), close(), ...
@@ -163,6 +174,8 @@ public class MVStore implements AutoCloseable {
     private final AtomicBoolean storeOperationInProgress = new AtomicBoolean();
 
     private volatile int state;
+
+    private volatile long closingThreadId;
 
     private final FileStore<?> fileStore;
 
@@ -227,7 +240,7 @@ public class MVStore implements AutoCloseable {
     private volatile boolean metaChanged;
 
 
-    private volatile MVStoreException panicException;
+    private final AtomicReference<MVStoreException> panicException = new AtomicReference<>();
 
     private long lastTimeAbsolute;
 
@@ -270,51 +283,186 @@ public class MVStore implements AutoCloseable {
         keysPerPage = DataUtils.getConfigParam(config, "keysPerPage", 48);
         backgroundExceptionHandler =
                 (UncaughtExceptionHandler)config.get("backgroundExceptionHandler");
-        if (fileStore != null) {
-            // 19 KB memory is about 1 KB storage
-            int kb = Math.max(1, Math.min(19, Utils.scaleForAvailableMemory(64))) * 1024;
-            kb = DataUtils.getConfigParam(config, "autoCommitBufferSize", kb);
-            autoCommitMemory = kb * 1024;
-            char[] encryptionKey = (char[]) config.remove("encryptionKey");
-            MVMap<String, String> metaMap = null;
-            // there is no need to lock store here, since it is not opened (or even created) yet,
-            // just to make some assertions happy, when they ensure single-threaded access
-            storeLock.lock();
-            try {
-                if (fileStoreShallBeOpen) {
-                    boolean readOnly = config.containsKey("readOnly");
-                    fileStore.open(fileName, readOnly, encryptionKey);
+        storeLock.lock();
+        try {
+            if (fileStore != null) {
+                // 19 KB memory is about 1 KB storage
+                int kb = Math.max(1, Math.min(19, Utils.scaleForAvailableMemory(64))) * 1024;
+                kb = DataUtils.getConfigParam(config, "autoCommitBufferSize", kb);
+                DataUtils.checkArgument(kb <= MAX_AUTO_COMMIT_BUFFER_SIZE_KB,
+                        "autoCommitBufferSize {0} KB is too large, maximum is {1} KB",
+                        kb, MAX_AUTO_COMMIT_BUFFER_SIZE_KB);
+                autoCommitMemory = kb * 1024;
+                char[] encryptionKey = (char[]) config.remove("encryptionKey");
+                MVMap<String, String> metaMap = null;
+                try {
+                    if (fileStoreShallBeOpen) {
+                        boolean readOnly = config.containsKey("readOnly");
+                        fileStore.open(fileName, readOnly, encryptionKey);
+                    }
+                    fileStore.bind(this);
+                    metaMap = fileStore.start();
+                } catch (MVStoreException e) {
+                    panic(e);
+                } finally {
+                    if (encryptionKey != null) {
+                        Arrays.fill(encryptionKey, (char) 0);
+                    }
                 }
-                fileStore.bind(this);
-                metaMap = fileStore.start();
-            } catch (MVStoreException e) {
-                panic(e);
-            } finally {
-                if (encryptionKey != null) {
-                    Arrays.fill(encryptionKey, (char) 0);
-                }
-                unlockAndCheckPanicCondition();
+
+                meta = metaMap;
+                scrubMetaMap();
+
+                // setAutoCommitDelay starts the thread, but only if
+                // the parameter is different from the old value
+                int delay = DataUtils.getConfigParam(config, "autoCommitDelay", 1000);
+                setAutoCommitDelay(delay);
+            } else {
+                autoCommitMemory = 0;
+                meta = openMetaMap();
             }
-
-            meta = metaMap;
-            scrubMetaMap();
-
-            // setAutoCommitDelay starts the thread, but only if
-            // the parameter is different from the old value
-            int delay = DataUtils.getConfigParam(config, "autoCommitDelay", 1000);
-            setAutoCommitDelay(delay);
-        } else {
-            autoCommitMemory = 0;
-            meta = openMetaMap();
+            onVersionChange(currentVersion);
+        } finally {
+            unlockAndCheckPanicCondition();
         }
-        onVersionChange(currentVersion);
     }
 
     public MVMap<String,String> openMetaMap() {
-        int metaId = fileStore != null ? fileStore.getMetaMapId(this::getNextMapId) : 1;
+        int metaId = fileStore != null ? fileStore.getMetaMapId(this::getNextMapId) : getNextMapId();
         MVMap<String,String> map = new MVMap<>(this, metaId, StringDataType.INSTANCE, StringDataType.INSTANCE);
         map.setRootPos(getRootPos(map.getId()), currentVersion);
         return map;
+    }
+
+    /**
+     * Compact database file by copying only live pages.
+     * @param fileName to compact
+     * @param compress whether new database file should use compression
+     * @param fileStore open filestore instance based on fileName provided, if database is not encrypted
+     *                  it can be null, and the standard fileStore opening procedure will be used,
+     *                  but for encrypted files that fileStore is used as a factory with the knowledge of
+     *                  encryption key, and it must be supplied.
+     *                  This fileStore will be closed here.
+     */
+    public static void compact(String fileName, boolean compress, FileStore<?> fileStore) {
+        String tempName = fileName + Constants.SUFFIX_MV_STORE_TEMP_FILE;
+        compact(fileName, tempName, compress, fileStore);
+        MVStoreTool.moveAtomicReplace(tempName, fileName);
+    }
+
+    /**
+     * Copy all live pages from the source store to the target store.
+     *
+     * @param sourceFileName the name of the source store
+     * @param targetFileName the name of the target store
+     * @param compress whether to compress the data
+     * @param fileStore open filestore instance based on sourceFileName provided, if database is not encrypted
+     *                  it can be null, and the standard fileStore opening procedure will be used,
+     *                  but for encrypted files that fileStore is used as a factory with the knowledge of
+     *                  encryption key, and it must be supplied.
+     *                  This fileStore will be closed here.
+     */
+    public static void compact(String sourceFileName, String targetFileName, boolean compress,
+                                FileStore<?> fileStore) {
+        try {
+            FileUtils.delete(targetFileName);
+            Builder targetBuilder = new Builder();
+            if (fileStore == null) {
+                targetBuilder.fileName(targetFileName);
+            } else {
+                targetBuilder.adoptFileStore(fileStore.open(targetFileName, false));
+            }
+            if (compress) {
+                targetBuilder.compress();
+            }
+            try (MVStore target = targetBuilder.open()) {
+                if (fileStore != null) {
+                    fileStore.close();
+                    fileStore = null;
+                }
+                Builder sourceBuilder = new Builder().readOnly()
+                        .adoptFileStore(target.getFileStore().open(sourceFileName, true));
+                try (MVStore source = sourceBuilder.open()) {
+                    compact(source, target);
+                }
+            }
+        } finally {
+            if (fileStore != null) {
+                fileStore.close();
+            }
+        }
+    }
+
+    /**
+     * Copy all live pages from the source store to the target store.
+     *
+     * @param source the source store
+     * @param target the target store
+     */
+    private static void compact(MVStore source, MVStore target) {
+        target.setCurrentVersion(source.getCurrentVersion());
+        target.adjustLastMapId(source.getLastMapId());
+        int autoCommitDelay = target.getAutoCommitDelay();
+        boolean reuseSpace = target.isSpaceReused();
+        int poolSize = Integer.getInteger("h2.compactThreads",
+                Math.max(1, Runtime.getRuntime().availableProcessors() / 4));
+        ExecutorService pool = Executors.newFixedThreadPool(poolSize);
+        try {
+            target.setReuseSpace(false);  // disable unused chunks collection
+            target.setAutoCommitDelay(0); // disable autocommit
+            MVMap<String, String> sourceMeta = source.getMetaMap();
+            MVMap<String, String> targetMeta = target.getMetaMap();
+            for (Map.Entry<String, String> m : sourceMeta.entrySet()) {
+                String key = m.getKey();
+                if (key.startsWith(DataUtils.META_MAP)) {
+                    // ignore
+                } else if (key.startsWith(DataUtils.META_NAME)) {
+                    // ignore
+                } else {
+                    targetMeta.put(key, m.getValue());
+                }
+            }
+
+            CompletableFuture.allOf(
+                // We are going to cheat a little bit in the copyFrom() by employing "incomplete" pages,
+                // which would be spared of saving, but save completed pages underneath,
+                // and those may appear as dead (non-reachable).
+                // That's why it is important to preserve all chunks
+                // created in the process, especially if retention time
+                // is set to a lower value, or even 0.
+                source.getMapNames().stream().map(mapName ->
+                    CompletableFuture.runAsync(() -> {
+                        MVMap.Builder<Object, Object> mp = createGenericMapBuilder(mapName);
+                        MVMap<Object, Object> sourceMap = source.openMap(mapName, mp);
+                        MVMap<Object, Object> targetMap = target.openMap(mapName, mp);
+                        targetMap.copyFrom(sourceMap);
+                        targetMeta.put(MVMap.getMapKey(targetMap.getId()),
+                                        sourceMeta.get(MVMap.getMapKey(sourceMap.getId())));
+                    }, pool)
+                ).toArray(CompletableFuture[]::new)
+            ).join();
+            // this will end hacky mode of operation with incomplete pages
+            // end ensure that all pages are saved
+            target.commit();
+        } finally {
+            pool.shutdownNow();
+            target.setAutoCommitDelay(autoCommitDelay);
+            target.setReuseSpace(reuseSpace);
+        }
+    }
+
+    private static MVMap.Builder<Object, Object> createGenericMapBuilder(String mapName) {
+        MVMap.Builder<Object, Object> mp = MVStoreTool.getGenericMapBuilder();
+        // This is a hack to preserve chunks occupancy rate accounting.
+        // It exposes design deficiency flaw in MVStore related to lack of
+        // map's type metadata.
+        // TODO: Introduce type metadata which will allow to open any store
+        // TODO: without prior knowledge of keys / values types and map implementation
+        // TODO: (MVMap vs MVRTreeMap, regular vs. singleWriter etc.)
+        if (mapName.startsWith(TransactionStore.UNDO_LOG_NAME_PREFIX)) {
+            mp.singleWriter();
+        }
+        return mp;
     }
 
     private void scrubMetaMap() {
@@ -361,21 +509,34 @@ public class MVStore implements AutoCloseable {
         storeLock.unlock();
         MVStoreException exception = getPanicException();
         if (exception != null) {
-            closeImmediately();
-            throw exception;
+            if (!Utils.isBackgroundThread()) {
+                handleException(exception);
+                if (isOpen()) {
+                    closeImmediately();
+                }
+                throw exception;
+            }
         }
     }
 
-    public void panic(MVStoreException e) {
-        if (isOpen()) {
-            handleException(e);
-            panicException = e;
+    public void panic(Throwable e) {
+        panic(DataUtils.newMVStoreException(DataUtils.ERROR_INTERNAL, "{0}", e.toString(), e));
+    }
+
+    public void panic(MVStoreException exception) {
+        if (panicException.compareAndSet(null, exception)) {
+            if (isOpen()) {
+                handleException(exception);
+                if (!Utils.isBackgroundThread()) {
+                    closeImmediately();
+                }
+            }
         }
-        throw e;
+        throw exception;
     }
 
     public MVStoreException getPanicException() {
-        return panicException;
+        return panicException.get();
     }
 
     /**
@@ -629,28 +790,7 @@ public class MVStore implements AutoCloseable {
      */
     public void close(int allowedCompactionTime) {
         if (!isClosed()) {
-            if (fileStore != null) {
-                boolean compactFully = allowedCompactionTime == -1;
-                if (fileStore.isReadOnly()) {
-                    compactFully = false;
-                } else {
-                    commit();
-                }
-                if (compactFully) {
-                    allowedCompactionTime = 0;
-                }
-
-                closeStore(true, allowedCompactionTime);
-
-                String fileName = fileStore.getFileName();
-                if (compactFully && FileUtils.exists(fileName)) {
-                    // the file could have been deleted concurrently,
-                    // so only compact if the file still exists
-                    MVStoreTool.compact(fileName, true);
-                }
-            } else {
-                close();
-            }
+            closeStore(true, allowedCompactionTime);
         }
     }
 
@@ -660,54 +800,62 @@ public class MVStore implements AutoCloseable {
      * This method ignores all errors.
      */
     public void closeImmediately() {
-        try {
-            closeStore(false, 0);
-        } catch (Throwable e) {
-            handleException(e);
-        }
+        closeStore(false, 0);
     }
 
     private void closeStore(boolean normalShutdown, int allowedCompactionTime) {
         // If any other thead have already initiated closure procedure,
-        // isClosed() would wait until closure is done and then  we jump out of the loop.
+        // isClosed() would wait until closure is done, and then we jump out of the loop.
         // This is a subtle difference between !isClosed() and isOpen().
         while (!isClosed()) {
-            setAutoCommitDelay(-1);
+            setAutoCommitDelay(normalShutdown ? -1 : 0);    // stop background thread (with/without waiting)
             setOldestVersionTracker(null);
             storeLock.lock();
             try {
-                if (state == STATE_OPEN) {
-                    state = STATE_STOPPING;
-                    try {
-                        try {
-                            if (normalShutdown && fileStore != null && !fileStore.isReadOnly()) {
-                                for (MVMap<?, ?> map : maps.values()) {
-                                    if (map.isClosed()) {
-                                        fileStore.deregisterMapRoot(map.getId());
-                                    }
-                                }
-                                setRetentionTime(0);
-                                commit();
-                                assert oldestVersionToKeep.get() == currentVersion : oldestVersionToKeep.get() + " != "
-                                        + currentVersion;
-                                fileStore.stop(allowedCompactionTime);
-                            }
+                assert state == STATE_OPEN : state;
+                state = STATE_STOPPING;
+                closingThreadId = Thread.currentThread().getId();
 
-                            if (meta != null) {
-                                meta.close();
+                try {
+                    boolean compactFully = false;
+                    try {
+                        if (normalShutdown && fileStore != null && !fileStore.isReadOnly()) {
+                            compactFully = allowedCompactionTime == -1 && fileStoreShallBeClosed;
+                            for (MVMap<?, ?> map : maps.values()) {
+                                if (map.isClosed()) {
+                                    fileStore.deregisterMapRoot(map.getId());
+                                }
                             }
-                            for (MVMap<?, ?> m : new ArrayList<>(maps.values())) {
-                                m.close();
-                            }
-                            maps.clear();
-                        } finally {
-                            if (fileStore != null && fileStoreShallBeClosed) {
-                                fileStore.close();
+                            commit();
+                            // after restart all chunks held by RETENTION_TIME will be dead anyway
+                            fileStore.stopRetainingUnusedChunks();
+                            fileStore.stop(compactFully ? 0 : allowedCompactionTime);
+                        }
+
+                        if (meta != null) {
+                            meta.close();
+                        }
+                        for (MVMap<?, ?> m : new ArrayList<>(maps.values())) {
+                            m.close();
+                        }
+                        maps.clear();
+
+                        if (compactFully) {
+                            String fileName = fileStore.getFileName();
+                            if (FileUtils.exists(fileName)) {
+                                // the file could have been deleted concurrently,
+                                // so only compact if the file still exists
+                                compact(fileName, true, fileStore);
+                                // fileStore has been closed within the call above
                             }
                         }
                     } finally {
-                        state = STATE_CLOSED;
+                        if (fileStore != null && fileStoreShallBeClosed) {
+                            fileStore.close();
+                        }
                     }
+                } finally {
+                    state = STATE_CLOSED;
                 }
             } finally {
                 storeLock.unlock();
@@ -728,7 +876,7 @@ public class MVStore implements AutoCloseable {
     /**
      * Unlike regular commit this method returns immediately if there is commit
      * in progress on another thread, otherwise it acts as regular commit.
-     *
+     * <p>
      * This method may return BEFORE this thread changes are actually persisted!
      *
      * @return the new version (incremented if there were changes) or -1 if there were no commit
@@ -772,9 +920,10 @@ public class MVStore implements AutoCloseable {
 
     private long commit(Predicate<MVStore> check) {
         if(canStartStoreOperation()) {
+            long versionAtStart = currentVersion;
             storeLock.lock();
             try {
-                if (check.test(this)) {
+                if (currentVersion == versionAtStart && check.test(this)) {
                     return store(true);
                 }
             } finally {
@@ -788,24 +937,24 @@ public class MVStore implements AutoCloseable {
         // we need to prevent re-entrance, which may be possible,
         // because meta map is modified within storeNow() and that
         // causes beforeWrite() call with possibility of going back here
-        return !storeLock.isHeldByCurrentThread() || !storeOperationInProgress.get();
+        return !isLockedByCurrentThread() || !storeOperationInProgress.get();
     }
 
     private long store(boolean syncWrite) {
-        assert storeLock.isHeldByCurrentThread();
+        assert isLockedByCurrentThread();
         if (isOpenOrStopping() && hasUnsavedChanges() && storeOperationInProgress.compareAndSet(false, true)) {
             try {
                 @SuppressWarnings({"NonAtomicVolatileUpdate", "NonAtomicOperationOnVolatileField"})
                 long result = ++currentVersion;
                 if (fileStore == null) {
-                    setWriteVersion(currentVersion);
+                    setWriteVersion(result);
                 } else {
                     if (fileStore.isReadOnly()) {
                         throw DataUtils.newMVStoreException(
                                 DataUtils.ERROR_WRITING_FAILED, "This store is read-only");
                     }
                     fileStore.dropUnusedChunks();
-                    storeNow(syncWrite);
+                    storeNow(syncWrite, result);
                 }
                 return result;
             } finally {
@@ -830,16 +979,14 @@ public class MVStore implements AutoCloseable {
     @SuppressWarnings({"NonAtomicVolatileUpdate", "NonAtomicOperationOnVolatileField"})
     void storeNow() {
         // it is ok, since that path suppose to be single-threaded under storeLock
-        ++currentVersion;
-        storeNow(true);
+        storeNow(true, ++currentVersion);
     }
 
-    private void storeNow(boolean syncWrite) {
+    private void storeNow(boolean syncWrite, long version) {
         try {
             int currentUnsavedMemory = unsavedMemory;
-            long version = currentVersion;
 
-            assert storeLock.isHeldByCurrentThread();
+            assert isLockedByCurrentThread();
             fileStore.storeIt(collectChangedMapRoots(version), version, syncWrite);
 
             // some pages might have been changed in the meantime (in the newest
@@ -849,8 +996,7 @@ public class MVStore implements AutoCloseable {
         } catch (MVStoreException e) {
             panic(e);
         } catch (Throwable e) {
-            panic(DataUtils.newMVStoreException(DataUtils.ERROR_INTERNAL, "{0}", e.toString(),
-                    e));
+            panic(e);
         }
     }
 
@@ -915,19 +1061,40 @@ public class MVStore implements AutoCloseable {
         return fileStore != null && fileStore.hasChangesSince(lastStoredVersion);
     }
 
+    /**
+     * Perform a MVStore operation in exclusive mode (under {@link storeLock}).
+     * It also ensures that {@link FileStore} is in exclusive mode (locked),
+     * and no outstanding pipeline operations are in progress.
+     *
+     * @param operation to execute
+     */
     public void executeFilestoreOperation(Runnable operation) {
+        executeFilestoreOperation(Executors.callable(operation));
+    }
+
+    /**
+     * Perform a MVStore operation in exclusive mode (under {@link storeLock}).
+     * It also ensures that {@link FileStore} is in exclusive mode (locked),
+     * and no outstanding pipeline operations are in progress.
+     *
+     * @param operation to execute
+     * @return result of operation
+     * @param <T> type of the result
+     */
+    public <T> T executeFilestoreOperation(Callable<T> operation) {
+        T result = null;
         storeLock.lock();
         try {
             checkNotClosed();
-            fileStore.executeFileStoreOperation(operation);
+            result = fileStore.executeFileStoreOperation(operation);
         } catch (MVStoreException e) {
             panic(e);
         } catch (Throwable e) {
-            panic(DataUtils.newMVStoreException(
-                    DataUtils.ERROR_INTERNAL, "{0}", e.toString(), e));
+            panic(e);
         } finally {
             unlockAndCheckPanicCondition();
         }
+        return result;
     }
 
     <R> R tryExecuteUnderStoreLock(Callable<R> operation) throws InterruptedException {
@@ -938,8 +1105,7 @@ public class MVStore implements AutoCloseable {
             } catch (MVStoreException e) {
                 panic(e);
             } catch (Throwable e) {
-                panic(DataUtils.newMVStoreException(
-                        DataUtils.ERROR_INTERNAL, "{0}", e.toString(), e));
+                panic(e);
             } finally {
                 unlockAndCheckPanicCondition();
             }
@@ -955,7 +1121,7 @@ public class MVStore implements AutoCloseable {
         checkOpen();
         FileStore<?> f = fileStore;
         if (f != null) {
-            f.sync();
+            executeFilestoreOperation(f::sync);
         }
     }
 
@@ -1107,9 +1273,10 @@ public class MVStore implements AutoCloseable {
      * than the write operations).
      *
      * @param reuseSpace the new value
+     * @return previous state of the flag
      */
-    public void setReuseSpace(boolean reuseSpace) {
-        fileStore.setReuseSpace(reuseSpace);
+    public boolean setReuseSpace(boolean reuseSpace) {
+        return executeFilestoreOperation(() -> fileStore.setReuseSpace(reuseSpace));
     }
 
     public int getRetentionTime() {
@@ -1117,8 +1284,9 @@ public class MVStore implements AutoCloseable {
     }
 
     /**
-     * How long to retain old, persisted chunks, in milliseconds. Chunks that
-     * are older may be overwritten once they contain no live data.
+     * How long to retain old, persisted chunks, in milliseconds. A chunk that
+     * contains no live data may be overwritten once it has been unused for
+     * this time.
      * <p>
      * The default value is 45000 (45 seconds) when using the default file
      * store. It is assumed that a file system and hard disk will flush all
@@ -1166,7 +1334,7 @@ public class MVStore implements AutoCloseable {
      *
      * @return the version
      */
-    public long getVersionsToKeep() {
+    public int getVersionsToKeep() {
         return versionsToKeep;
     }
 
@@ -1196,8 +1364,9 @@ public class MVStore implements AutoCloseable {
         } while (!success);
         assert version <= currentVersion : version + " <= " + currentVersion;
 
-        if (oldestVersionTracker != null) {
-            oldestVersionTracker.accept(version);
+        LongConsumer versionTracker = oldestVersionTracker;
+        if (versionTracker != null) {
+            versionTracker.accept(version);
         }
     }
 
@@ -1260,13 +1429,13 @@ public class MVStore implements AutoCloseable {
                 // condition below is to prevent potential deadlock,
                 // because we should never seek storeLock while holding
                 // map root lock
-                (storeLock.isHeldByCurrentThread() || !map.getRoot().isLockedByCurrentThread()) &&
+                (isLockedByCurrentThread() || !map.getRoot().isLockedByCurrentThread()) &&
                 // to avoid infinite recursion via store() -> dropUnusedChunks() -> layout.remove()
                 fileStore.isRegularMap(map)) {
             saveNeeded = false;
             // check again, because it could have been written by now
-            if (autoCommitMemory > 0 && needStore()) {
-                // if unsaved memory creation rate is to high,
+            if (needStore()) {
+                // if unsaved memory creation rate is too high,
                 // some back pressure need to be applied
                 // to slow things down and avoid OOME
                 if (requireStore() && !map.isSingleWriter()) {
@@ -1453,7 +1622,10 @@ public class MVStore implements AutoCloseable {
     }
 
     /**
-     * Remove a map from the current version of the store.
+     * Prepare map removal from the store. This includes removal of its references by name and by id from meta map.
+     * It's still held in maps, so actual removal is delayed until all of its usages (iterators etc.) are completed.
+     * This is controlled by store versions, and actual removal is done by {@link MVStore#setWriteVersion(long)} and
+     * {@link MVMap#setWriteVersion(long)} when removal from maps and from layout is done.
      *
      * @param map the map to remove
      */
@@ -1508,7 +1680,7 @@ public class MVStore implements AutoCloseable {
         if(id > 0) {
             MVMap<?, ?> map = getMap(id);
             if (map == null) {
-                map = openMap(name, MVStoreTool.getGenericMapBuilder());
+                map = openMap(name, createGenericMapBuilder(name));
             }
             removeMap(map);
         }
@@ -1535,12 +1707,18 @@ public class MVStore implements AutoCloseable {
             String.format(Locale.ENGLISH, "%.2f%%", 100 * getUpdateFailureRatio()));
         consumer.accept("info.LEAF_RATIO", Integer.toString(getLeafRatio()));
 
+        if (isVersioningRequired()) {
+            consumer.accept("info.VERSIONS_TO_KEEP", Integer.toString(getVersionsToKeep()));
+            consumer.accept("info.OLDEST_VERS_TO_KEEP", Long.toString(getOldestVersionToKeep()));
+            consumer.accept("info.CURRENT_VERSION", Long.toString(getCurrentVersion()));
+        }
+
         if (fileStore != null) {
             fileStore.populateInfo(consumer);
         }
     }
 
-    boolean handleException(Throwable ex) {
+    void handleException(Throwable ex) {
         if (backgroundExceptionHandler != null) {
             try {
                 backgroundExceptionHandler.uncaughtException(Thread.currentThread(), ex);
@@ -1549,9 +1727,7 @@ public class MVStore implements AutoCloseable {
                     ex.addSuppressed(e);
                 }
             }
-            return true;
         }
-        return false;
     }
 
     boolean isOpen() {
@@ -1566,12 +1742,18 @@ public class MVStore implements AutoCloseable {
         if (isOpen()) {
             return false;
         }
-        storeLock.lock();
-        try {
-            return state == STATE_CLOSED;
-        } finally {
-            storeLock.unlock();
+        if (closingThreadId != Thread.currentThread().getId()) {
+            int millis = 1;
+            while (state != STATE_CLOSED) {
+                try {
+                    Thread.sleep(millis++);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
         }
+        return true;
     }
 
     private boolean isOpenOrStopping() {
@@ -1689,7 +1871,7 @@ public class MVStore implements AutoCloseable {
      */
     public void deregisterVersionUsage(TxCounter txCounter) {
         if(decrementVersionUsageCounter(txCounter)) {
-            if (storeLock.isHeldByCurrentThread()) {
+            if (isLockedByCurrentThread()) {
                 dropUnusedVersions();
             } else if (storeLock.tryLock()) {
                 try {
@@ -1712,7 +1894,12 @@ public class MVStore implements AutoCloseable {
         return txCounter != null &&  txCounter.decrementAndGet() <= 0;
     }
 
+    boolean isLockedByCurrentThread() {
+        return storeLock.isHeldByCurrentThread();
+    }
+
     void onVersionChange(long version) {
+        assert isLockedByCurrentThread();
         metaChanged = false;
         TxCounter txCounter = currentTxCounter;
         assert txCounter.get() >= 0;
@@ -1840,6 +2027,8 @@ public class MVStore implements AutoCloseable {
          * <p>
          * When the value is set to 0 or lower, data is not automatically
          * stored.
+         * <p>
+         * Values above 102400 (100 MB) are rejected when the store is opened.
          *
          * @param kb the write buffer size, in kilobytes
          * @return this
@@ -1919,7 +2108,9 @@ public class MVStore implements AutoCloseable {
         }
 
         /**
-         * Open the file in recovery mode, where some errors may be ignored.
+         * Open the file in recovery mode, where some errors may be ignored. A
+         * page that cannot be read is replaced by an empty page, and the
+         * exception is passed to the background exception handler.
          *
          * @return this
          */
@@ -1994,7 +2185,8 @@ public class MVStore implements AutoCloseable {
 
         /**
          * Set the listener to be used for exceptions that occur when writing in
-         * the background thread.
+         * the background thread, and for pages that cannot be read in recovery
+         * mode.
          *
          * @param exceptionHandler the handler
          * @return this
@@ -2021,9 +2213,9 @@ public class MVStore implements AutoCloseable {
             return set("fileStore", store);
         }
 
-        public Builder adoptFileStore(FileStore store) {
+        public Builder adoptFileStore(FileStore<?> store) {
             set("fileStoreIsAdopted", true);
-            return set("fileStore", store);
+            return fileStore(store);
         }
 
         /**

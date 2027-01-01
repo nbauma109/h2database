@@ -1,5 +1,5 @@
 /*
- * Copyright 2004-2023 H2 Group. Multiple-Licensed under the MPL 2.0,
+ * Copyright 2004-2026 H2 Group. Multiple-Licensed under the MPL 2.0,
  * and the EPL 1.0 (https://h2database.com/html/license.html).
  * Initial Developer: H2 Group
  */
@@ -85,12 +85,31 @@ public class Set extends Prepared {
     public long update() {
         Database database = getDatabase();
         String name = SetTypes.getTypeName(type);
+        // The blocks below update a persistent setting via
+        // addOrUpdateSetting(). For a setting that does not exist yet that
+        // method reaches addDatabaseObject(), which waits for the metadata
+        // lock before it takes the monitor on the database object, so such
+        // blocks must wait for the metadata lock before they enter their own
+        // synchronized (database) blocks. Otherwise a session that holds the
+        // metadata lock and needs the monitor (addSchemaObject(),
+        // removeSchemaObject(), other addDatabaseObject() /
+        // removeDatabaseObject() calls) is blocked by this wait, which
+        // inverts the lock order and can only be resolved by the metadata
+        // lock timeout of the waiter. For an existing setting
+        // addOrUpdateSetting() only updates the metadata row (updateMeta(),
+        // which does not wait for the metadata lock), so no metadata lock is
+        // taken there: the Engine applies a setting that is carried in the
+        // connection URL with a SET command at connection open, and that must
+        // not block on concurrent DDL.
         switch (type) {
         case SetTypes.ALLOW_LITERALS: {
             session.getUser().checkAdmin();
             int value = getIntValue();
             if (value < 0 || value > 2) {
                 throw DbException.getInvalidValueException("ALLOW_LITERALS", value);
+            }
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
             }
             synchronized (database) {
                 database.setAllowLiterals(value);
@@ -103,6 +122,9 @@ public class Set extends Prepared {
             int value = getIntValue();
             if (value < 0) {
                 throw DbException.getInvalidValueException("CACHE_SIZE", value);
+            }
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
             }
             synchronized (database) {
                 database.setCacheSize(value);
@@ -127,6 +149,12 @@ public class Set extends Prepared {
                 // use the system session so that the current transaction
                 // (if any) is not committed
                 SessionLocal sysSession = database.getSystemSession();
+                // The metadata lock must be taken for the system session,
+                // because the system session performs the update and commits
+                // it here (see the comment at the switch statement above).
+                if (database.findSetting(name) == null) {
+                    database.lockMeta(sysSession);
+                }
                 synchronized (sysSession) {
                     synchronized (database) {
                         addOrUpdateSetting(sysSession, name, value, 0);
@@ -156,6 +184,9 @@ public class Set extends Prepared {
                 }
                 compareMode = CompareMode.getInstance(stringValue, strength);
             }
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
+            }
             synchronized (database) {
                 CompareMode old = database.getCompareMode();
                 if (old.equals(compareMode)) {
@@ -176,6 +207,9 @@ public class Set extends Prepared {
                 // just ignore the command if not starting
                 // this avoids problems when running recovery scripts
                 int value = getIntValue();
+                if (database.findSetting(name) == null) {
+                    database.lockMeta(session);
+                }
                 synchronized (database) {
                     addOrUpdateSetting(name, null, value);
                 }
@@ -197,6 +231,9 @@ public class Set extends Prepared {
             } else if (value < 0) {
                 throw DbException.getInvalidValueException("DB_CLOSE_DELAY", value);
             }
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
+            }
             synchronized (database) {
                 database.setCloseDelay(value);
                 addOrUpdateSetting(name, null, value);
@@ -209,6 +246,9 @@ public class Set extends Prepared {
             if (value < 0) {
                 throw DbException.getInvalidValueException("DEFAULT_LOCK_TIMEOUT", value);
             }
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
+            }
             synchronized (database) {
                 addOrUpdateSetting(name, null, value);
             }
@@ -217,6 +257,9 @@ public class Set extends Prepared {
         case SetTypes.DEFAULT_TABLE_TYPE: {
             session.getUser().checkAdmin();
             int value = getIntValue();
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
+            }
             synchronized (database) {
                 database.setDefaultTableType(value);
                 addOrUpdateSetting(name, null, value);
@@ -249,6 +292,9 @@ public class Set extends Prepared {
         }
         case SetTypes.JAVA_OBJECT_SERIALIZER: {
             session.getUser().checkAdmin();
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
+            }
             synchronized (database) {
                 Table table = database.getFirstUserTable();
                 if (table != null) {
@@ -263,6 +309,9 @@ public class Set extends Prepared {
         case SetTypes.IGNORECASE: {
             session.getUser().checkAdmin();
             int value = getIntValue();
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
+            }
             synchronized (database) {
                 database.setIgnoreCase(value == 1);
                 addOrUpdateSetting(name, null, value);
@@ -272,6 +321,9 @@ public class Set extends Prepared {
         case SetTypes.LOCK_MODE: {
             session.getUser().checkAdmin();
             int value = getIntValue();
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
+            }
             synchronized (database) {
                 database.setLockMode(value);
                 addOrUpdateSetting(name, null, value);
@@ -291,6 +343,9 @@ public class Set extends Prepared {
             int value = getIntValue();
             if (value < 0) {
                 throw DbException.getInvalidValueException("MAX_LENGTH_INPLACE_LOB", value);
+            }
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
             }
             synchronized (database) {
                 database.setMaxLengthInplaceLob(value);
@@ -312,6 +367,9 @@ public class Set extends Prepared {
             if (value < 0) {
                 throw DbException.getInvalidValueException("MAX_MEMORY_ROWS", value);
             }
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
+            }
             synchronized (database) {
                 database.setMaxMemoryRows(value);
                 addOrUpdateSetting(name, null, value);
@@ -323,6 +381,9 @@ public class Set extends Prepared {
             int value = getIntValue();
             if (value < 0) {
                 throw DbException.getInvalidValueException("MAX_MEMORY_UNDO", value);
+            }
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
             }
             synchronized (database) {
                 addOrUpdateSetting(name, null, value);
@@ -363,8 +424,7 @@ public class Set extends Prepared {
             break;
         }
         case SetTypes.REDO_LOG_BINARY: {
-            DbException.getUnsupportedException("MV_STORE + SET REDO_LOG_BINARY");
-            break;
+            throw DbException.getUnsupportedException("MV_STORE + SET REDO_LOG_BINARY");
         }
         case SetTypes.REFERENTIAL_INTEGRITY: {
             session.getUser().checkAdmin();
@@ -436,6 +496,9 @@ public class Set extends Prepared {
                 throw DbException.getInvalidValueException("TRACE_MAX_FILE_SIZE", value);
             }
             int size = value * (1024 * 1024);
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
+            }
             synchronized (database) {
                 database.getTraceSystem().setMaxFileSize(size);
                 addOrUpdateSetting(name, null, value);
@@ -461,6 +524,9 @@ public class Set extends Prepared {
             if (value < 0) {
                 throw DbException.getInvalidValueException("WRITE_DELAY", value);
             }
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
+            }
             synchronized (database) {
                 database.setWriteDelay(value);
                 addOrUpdateSetting(name, null, value);
@@ -472,6 +538,9 @@ public class Set extends Prepared {
             int value = getIntValue();
             if (value < 0) {
                 throw DbException.getInvalidValueException("RETENTION_TIME", value);
+            }
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
             }
             synchronized (database) {
                 database.setRetentionTime(value);
@@ -502,6 +571,9 @@ public class Set extends Prepared {
             session.getUser().checkAdmin();
             boolean value = expression.optimize(session).getBooleanValue(session);
             try {
+                if (database.findSetting(name) == null) {
+                    database.lockMeta(session);
+                }
                 synchronized (database) {
                     if (value) {
                         database.setAuthenticator(AuthenticatorFactory.createAuthenticator());
@@ -524,6 +596,9 @@ public class Set extends Prepared {
         case SetTypes.IGNORE_CATALOGS: {
             session.getUser().checkAdmin();
             int value = getIntValue();
+            if (database.findSetting(name) == null) {
+                database.lockMeta(session);
+            }
             synchronized (database) {
                 database.setIgnoreCatalogs(value == 1);
                 addOrUpdateSetting(name, null, value);
@@ -559,7 +634,7 @@ public class Set extends Prepared {
         default:
             throw DbException.getInternalError("type="+type);
         }
-        // the meta data information has changed
+        // the metadata information has changed
         database.getNextModificationDataId();
         // query caches might be affected as well, for example
         // when changing the compatibility mode
@@ -602,6 +677,11 @@ public class Set extends Prepared {
     private void addOrUpdateSetting(SessionLocal session, String name, String s, int v) {
         Database database = session.getDatabase();
         assert Thread.holdsLock(database);
+        // For a setting that does not exist yet the callers must wait for the
+        // metadata lock before they take this monitor, otherwise the
+        // addDatabaseObject() call below waits for the metadata lock under
+        // the monitor and inverts the lock order, see the comment in
+        // update(). For an existing setting no metadata lock is involved.
         if (database.isReadOnly()) {
             return;
         }
