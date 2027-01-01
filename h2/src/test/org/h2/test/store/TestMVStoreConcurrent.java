@@ -13,9 +13,8 @@ import java.util.ConcurrentModificationException;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Random;
-import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Phaser;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -586,7 +585,8 @@ public class TestMVStoreConcurrent extends TestMVStore {
         String fileNameRestore = getBaseDir() + "/" + getTestName() + ".bck";
         FileUtils.delete(fileName);
         FileUtils.delete(fileNameRestore);
-        CyclicBarrier barrier = new CyclicBarrier(2);
+        // a terminated phaser stays so, unlike a CyclicBarrier after reset()
+        Phaser barrier = new Phaser(2);
         AtomicInteger mapSize = new AtomicInteger(0);
         try (MVStore s = new MVStore.Builder()
                                     .fileName(fileName)
@@ -598,7 +598,7 @@ public class TestMVStoreConcurrent extends TestMVStore {
             Task task = new Task() {
                 @Override
                 public void call() throws Exception {
-                    for (int runCount = 1; !stop && !barrier.isBroken(); runCount++) {
+                    for (int runCount = 1; !stop && !barrier.isTerminated(); runCount++) {
                         for (int i = 0; i < 10; i++) {
                             int key = r.nextInt(2_000);
                             map.put(key, new byte[r.nextInt(1_000)]);
@@ -612,12 +612,8 @@ public class TestMVStoreConcurrent extends TestMVStore {
                         }
 
                         if(runCount % 20 == 0) {
-                            try {
-                                mapSize.set(map.size());
-                                barrier.await();
-                            } catch (BrokenBarrierException e) {
-                                break;
-                            }
+                            mapSize.set(map.size());
+                            barrier.arriveAndAwaitAdvance();
                         }
                     }
                 }
@@ -630,7 +626,7 @@ public class TestMVStoreConcurrent extends TestMVStore {
                     FileUtils.delete(archiveName);
                     try (OutputStream out = FileUtils.newOutputStream(archiveName, false)) {
                         try (ZipOutputStream zip = new ZipOutputStream(out)) {
-                            barrier.await();
+                            barrier.arriveAndAwaitAdvance();
                             expectedSize = mapSize.get();
                             s.getFileStore().backup(zip);
                         }
@@ -663,7 +659,7 @@ public class TestMVStoreConcurrent extends TestMVStore {
                     Thread.sleep(10);
                 }
             } finally {
-                barrier.reset();
+                barrier.forceTermination();
                 task.get();
             }
         }
