@@ -161,6 +161,11 @@ public class Mode {
     public boolean sysDummy1;
 
     /**
+     * Support the Oracle view ALL_SEQUENCES.
+     */
+    public boolean allSequences;
+
+    /**
      * Text can be concatenated using '+'.
      */
     public boolean allowPlusForStringConcat;
@@ -684,6 +689,7 @@ public class Mode {
         mode.alterTableModifyColumn = true;
         mode.alterTableModifyColumnPreserveNullability = true;
         mode.decimalSequences = true;
+        mode.allSequences = true;
         mode.charAndByteLengthUnits = true;
         mode.nextvalAndCurrvalPseudoColumns = true;
         mode.mergeWhere = true;
