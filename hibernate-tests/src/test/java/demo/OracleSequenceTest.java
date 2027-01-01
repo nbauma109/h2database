@@ -10,6 +10,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.UUID;
 
+import org.hibernate.MappingException;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
 import org.hibernate.Transaction;
@@ -43,14 +44,18 @@ class OracleSequenceTest {
     void validationReportsAMissingSequence() throws SQLException {
         save("create");
         execute("drop sequence item_seq");
-        assertValidationFails("missing sequence");
+        SchemaManagementException e = assertThrows(SchemaManagementException.class,
+                () -> sessionFactory("validate").close());
+        assertTrue(e.getMessage().contains("missing sequence"), e.getMessage());
     }
 
     @Test
-    void validationReportsAWrongIncrement() throws SQLException {
+    void startupReportsAWrongIncrement() throws SQLException {
         save("create");
         execute("alter sequence item_seq increment by 10");
-        assertValidationFails("inconsistent increment-size");
+        // the id generator already compares the increment during startup
+        MappingException e = assertThrows(MappingException.class, () -> sessionFactory("validate").close());
+        assertTrue(e.getCause().getMessage().contains("increment size"), e.getCause().getMessage());
     }
 
     private Long save(String schemaAction) {
@@ -61,12 +66,6 @@ class OracleSequenceTest {
             transaction.commit();
             return item.getId();
         }
-    }
-
-    private void assertValidationFails(String message) {
-        SchemaManagementException e = assertThrows(SchemaManagementException.class,
-                () -> sessionFactory("validate").close());
-        assertTrue(e.getMessage().contains(message), e.getMessage());
     }
 
     private SessionFactory sessionFactory(String schemaAction) {
