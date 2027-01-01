@@ -48,6 +48,7 @@ public class TestCompatibilityOracle extends TestDb {
         testSequenceNextval();
         testVarchar();
         testAllSequences();
+        testAllSequencesQualifiedColumns();
         deleteDb("oracle");
     }
 
@@ -112,6 +113,26 @@ public class TestCompatibilityOracle extends TestDb {
         stat.execute("set mode regular");
         assertThrows(ErrorCode.TABLE_OR_VIEW_NOT_FOUND_1, stat).executeQuery("select * from all_sequences");
         conn.close();
+    }
+
+    private void testAllSequencesQualifiedColumns() throws SQLException {
+        for (String url : new String[] { "oracle;MODE=Oracle", "oracle;MODE=Oracle;DATABASE_TO_LOWER=TRUE" }) {
+            deleteDb("oracle");
+            Connection conn = getConnection(url);
+            Statement stat = conn.createStatement();
+            stat.execute("create sequence s");
+            String query = "select count(all_sequences.sequence_name) from all_sequences";
+            assertSingleValue(stat, query, 1);
+            assertSingleValue(stat, "select count(ALL_SEQUENCES.SEQUENCE_NAME) from SYS.ALL_SEQUENCES", 1);
+            stat.execute("create view v as " + query.replace(" from ", " c from "));
+            if (!config.memory) {
+                conn.close();
+                conn = getConnection(url);
+                stat = conn.createStatement();
+            }
+            assertSingleValue(stat, "select * from v", 1);
+            conn.close();
+        }
     }
 
     private void testNotNullSyntax() throws SQLException {

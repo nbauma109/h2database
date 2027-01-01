@@ -35,7 +35,7 @@ public class AllSequencesTable extends VirtualConstructedTable {
      *            the database
      */
     public AllSequencesTable(Database database) {
-        super(database.getMainSchema(), 0, NAME);
+        super(database.getMainSchema(), 0, database.sysIdentifier(NAME));
         setColumns(new Column[] { //
                 column(database, "SEQUENCE_OWNER", TypeInfo.TYPE_VARCHAR), //
                 column(database, "SEQUENCE_NAME", TypeInfo.TYPE_VARCHAR), //
