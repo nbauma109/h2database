@@ -29,6 +29,7 @@ import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexFormatTooNewException;
 import org.apache.lucene.index.IndexFormatTooOldException;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
@@ -334,8 +335,12 @@ public class FullTextLucene extends FullText {
                     IndexWriter writer = new IndexWriter(indexDir, conf);
                     //see https://cwiki.apache.org/confluence/display/lucene/NearRealtimeSearch
                     access = new IndexAccess(writer);
-                } catch (IndexFormatTooOldException e) {
+                } catch (IndexFormatTooOldException | IndexFormatTooNewException e) {
+                    // Too new: written by Lucene 9, used by H2 releases that
+                    // require Java 11. The index is derived data, rebuild it.
                     reindex(conn);
+                    // the triggers created by reindex may have opened it
+                    access = INDEX_ACCESS.get(path);
                     continue;
                 } catch (IOException e) {
                     throw convertException(e);

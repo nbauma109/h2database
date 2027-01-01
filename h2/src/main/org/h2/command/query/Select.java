@@ -645,7 +645,8 @@ public class Select extends Query {
                 // special case: order by _ROWID_
                 Index index = topTableFilter.getTable().getScanIndex(session);
                 if (index.isRowIdIndex()) {
-                    return Collections.singletonList(new IndexSort(index, needMore ? sortedColumns : IndexSort.FULLY_SORTED,
+                    return Collections.singletonList(new IndexSort(index,
+                            needMore ? sortedColumns : IndexSort.FULLY_SORTED,
                             (sortTypes[sortIndex[0]] & SortOrder.DESCENDING) != 0));
                 }
             }

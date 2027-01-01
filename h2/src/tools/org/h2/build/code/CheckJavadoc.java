@@ -55,7 +55,8 @@ public class CheckJavadoc {
                 }
             }
             if (foundJava && !foundPackageHtml) {
-                System.out.println("No package-info.java or package.html file, but a Java file found at: " + file.toAbsolutePath());
+                System.out.println("No package-info.java or package.html file, but a Java file found at: "
+                        + file.toAbsolutePath());
                 errorCount++;
             }
         } else {

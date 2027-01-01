@@ -1274,6 +1274,8 @@ org.h2.fulltext.FullText.searchData(conn, text, limit, offset);
 <p>
 To use the Apache Lucene full text search, you need the Lucene library in the classpath.
 Apache Lucene 8.5.2 or binary compatible version is required.
+Full text indexes written with Lucene 9 (by H2 releases that require Java 11)
+are rebuilt automatically when they are first opened.
 How to do that depends on the application; if you use the H2 Console, you can add the Lucene
 jar file to the environment variables <code>H2DRIVERS</code> or
 <code>CLASSPATH</code>.

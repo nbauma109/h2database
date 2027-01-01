@@ -5,6 +5,8 @@
  */
 package org.h2.test.db;
 
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.Reader;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -76,6 +78,7 @@ public class TestFullText extends TestDb {
                 testPerformance(true);
                 testReopen(true);
                 testDropIndex(true);
+                testNewerIndexFormat();
             } catch (ClassNotFoundException | NoClassDefFoundError e) {
                 println("Class not found, not tested: " + LUCENE_FULLTEXT_CLASS_NAME);
                 // ok
@@ -371,6 +374,53 @@ public class TestFullText extends TestDb {
         conn.close();
         deleteDb("fullText");
         FileUtils.deleteRecursive(getBaseDir() + "/fullText", false);
+    }
+
+    private void testNewerIndexFormat() throws Exception {
+        if (config.memory) {
+            return;
+        }
+        deleteDb("fullTextNewer");
+        String indexDir = getBaseDir() + "/fullTextNewer";
+        FileUtils.deleteRecursive(indexDir, false);
+        Connection conn = getConnection("fullTextNewer");
+        Statement stat = conn.createStatement();
+        initFullText(stat, true);
+        stat.execute("CREATE TABLE TEST(ID INT PRIMARY KEY, NAME VARCHAR)");
+        stat.execute("INSERT INTO TEST VALUES(1, 'Hello World')");
+        stat.execute("CALL FTL_CREATE_INDEX('PUBLIC', 'TEST', NULL)");
+        conn.close();
+
+        // pretend that the index was written by a newer version of Lucene
+        int changed = 0;
+        for (String file : FileUtils.newDirectoryStream(indexDir)) {
+            if (FileUtils.getName(file).startsWith("segments_")) {
+                byte[] data;
+                try (InputStream in = FileUtils.newInputStream(file)) {
+                    data = IOUtils.readBytesAndClose(in, -1);
+                }
+                // last byte of the format version, which follows the magic
+                // number and the codec name "segments"
+                data[16] = 127;
+                try (OutputStream out = FileUtils.newOutputStream(file, false)) {
+                    out.write(data);
+                }
+                changed++;
+            }
+        }
+        assertEquals(1, changed);
+
+        // the index is rebuilt, and kept up to date afterwards
+        conn = getConnection("fullTextNewer");
+        stat = conn.createStatement();
+        stat.execute("INSERT INTO TEST VALUES(2, 'Hello Again')");
+        ResultSet rs = stat.executeQuery("SELECT * FROM FTL_SEARCH('Hello', 0, 0)");
+        assertTrue(rs.next());
+        assertTrue(rs.next());
+        assertFalse(rs.next());
+        conn.close();
+        deleteDb("fullTextNewer");
+        FileUtils.deleteRecursive(indexDir, false);
     }
 
     private void testCreateDropLucene() throws SQLException, SecurityException,

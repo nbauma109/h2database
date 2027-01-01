@@ -7,6 +7,9 @@ package org.h2.mvstore;
 
 import static org.h2.engine.Constants.MEMORY_POINTER;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.AbstractList;
 import java.util.AbstractMap;
 import java.util.AbstractSet;
@@ -1949,6 +1952,33 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
 
     private static final int CPU_COUNT = Runtime.getRuntime().availableProcessors();
 
+    private static final MethodHandle ON_SPIN_WAIT = findOnSpinWait();
+
+    /**
+     * Hints that the caller is busy-waiting. Calls Thread.onSpinWait() on Java
+     * 9 and later, and Thread.yield() on Java 8, which has no such hint.
+     */
+    private static void spinWait() {
+        if (ON_SPIN_WAIT == null) {
+            Thread.yield();
+            return;
+        }
+        try {
+            ON_SPIN_WAIT.invokeExact();
+        } catch (Throwable e) {
+            throw DataUtils.newMVStoreException(DataUtils.ERROR_INTERNAL, "Spin wait failed", e);
+        }
+    }
+
+    private static MethodHandle findOnSpinWait() {
+        try {
+            return MethodHandles.publicLookup().findStatic(Thread.class, "onSpinWait",
+                    MethodType.methodType(void.class));
+        } catch (NoSuchMethodException | IllegalAccessException e) {
+            return null;
+        }
+    }
+
     /**
      * Try to lock the root.
      *
@@ -1965,7 +1995,7 @@ public class MVMap<K, V> extends AbstractMap<K, V> implements ConcurrentMap<K, V
         RootReference<K,V> oldRootReference = rootReference.previous;
 
         if (attempt < CPU_COUNT) {
-            Thread.yield();
+            spinWait();
         } else {
             int estimatedContention = estimateContention(rootReference, oldRootReference);
             if (attempt < CPU_COUNT + (CPU_COUNT + estimatedContention) / 2) {
