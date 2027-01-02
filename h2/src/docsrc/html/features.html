@@ -1076,6 +1076,12 @@ or the SQL statement <code>SET MODE Oracle</code>.
 </li><li>Merge when matched clause may have WHERE clause.
 </li><li>MINUS can be used instead of EXCEPT.
 </li><li>SYSDATE and SYSTIMESTAMP are supported.
+</li><li>The <code>ALL_SEQUENCES</code> view is available (optionally qualified as
+    <code>SYS.ALL_SEQUENCES</code>). It is used, for example, by Hibernate ORM.
+    Sequences of identity columns are not listed.
+    The qualified name <code>SYS.ALL_SEQUENCES</code> also works in other modes.
+</li><li><code>DatabaseMetaData.getColumns()</code> returns <code>NUMBER</code> as the type name of
+    <code>NUMERIC</code> and <code>DECIMAL</code> columns, as expected by the schema validation of Hibernate ORM.
 </li></ul>
 
 <h3>PostgreSQL Compatibility Mode</h3>

@@ -597,7 +597,7 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
                     // DATA_TYPE
                     ValueInteger.get(DataType.convertTypeToSQLType(type)),
                     // TYPE_NAME
-                    getDataTypeName(type),
+                    getColumnTypeName(type),
                     // COLUMN_SIZE
                     precision,
                     // BUFFER_LENGTH
@@ -635,6 +635,13 @@ public final class DatabaseMetaLocal extends DatabaseMetaLocalBase {
                     // IS_GENERATEDCOLUMN
                     isGenerated ? YES : NO);
         }
+    }
+
+    private Value getColumnTypeName(TypeInfo type) {
+        if (type.getValueType() == Value.NUMERIC && session.getMode().numericColumnsAsNumber) {
+            return getString("NUMBER");
+        }
+        return getDataTypeName(type);
     }
 
     @Override

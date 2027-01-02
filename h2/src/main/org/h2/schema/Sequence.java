@@ -570,6 +570,17 @@ public final class Sequence extends SchemaObject {
         return baseValue;
     }
 
+    /**
+     * Returns the reserved high-water mark, it is ahead of the base value by
+     * the cached values. It is written to disk by {@link #flush}, which may
+     * still be in progress.
+     *
+     * @return the reserved high-water mark
+     */
+    public synchronized long getPersistedValue() {
+        return margin;
+    }
+
     public synchronized long getCurrentValue() {
         return baseValue - increment;
     }

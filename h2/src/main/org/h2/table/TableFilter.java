@@ -1049,6 +1049,10 @@ public class TableFilter implements ColumnResolver {
 
     @Override
     public String getSchemaName() {
+        if (alias == null && table instanceof AllSequencesTable) {
+            // allow SYS.ALL_SEQUENCES.column, SYS is not a real schema
+            return session.getDatabase().sysIdentifier("SYS");
+        }
         if (alias == null && !(table instanceof VirtualTable)) {
             return (synonym != null ? synonym.getSchema() : table.getSchema()).getName();
         }
