@@ -1,6 +1,6 @@
 # Hibernate tests for Oracle compatibility mode
 
-Runs Hibernate's Oracle dialect against the H2 built from this repository. The `Hibernate tests` CI job does:
+Runs Hibernate's Oracle dialect against the H2 built from this repository. To run locally what the `Hibernate tests` CI job does:
 
 ```sh
 rm -f h2/bin/h2-[0-9]*.jar   # only one jar may match below

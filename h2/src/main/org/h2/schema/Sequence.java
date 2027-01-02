@@ -575,7 +575,7 @@ public final class Sequence extends SchemaObject {
      * the cached values. It is written to disk by {@link #flush}, which may
      * still be in progress.
      *
-     * @return the persisted value
+     * @return the reserved high-water mark
      */
     public synchronized long getPersistedValue() {
         return margin;
